@@ -133,7 +133,7 @@ import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 # todos os hooks que o git chama pela pasta de hooks, para encaminhar ao hook
 # local do repositório (fsmonitor-watchman fica fora: é configurado por core.fsmonitor)
@@ -7507,13 +7507,14 @@ def _url_local_valida(url: str) -> bool:
 def _origem_url(url: str) -> str:
     """Origem completa (scheme://host:porta) da URL, com porta padrão."""
     partes = urllib.parse.urlsplit(url)
-    host = partes.hostname or ""
+    esquema = partes.scheme.lower()
+    host = (partes.hostname or "").lower().rstrip(".")
     if ":" in host:
         host = f"[{host}]"
     porta = partes.port
     if porta is None:
-        porta = 443 if partes.scheme == "https" else 80
-    return f"{partes.scheme}://{host}:{porta}"
+        porta = 443 if esquema == "https" else 80
+    return f"{esquema}://{host}:{porta}"
 
 
 def _com_origem(url: str, nova_url: str) -> str:
@@ -7523,6 +7524,47 @@ def _com_origem(url: str, nova_url: str) -> str:
     return urllib.parse.urlunsplit(
         (nova.scheme, nova.netloc, partes.path, partes.query,
          partes.fragment))
+
+
+def _location_na_guarda(valor: str, origem_destino: str,
+                        esquema_destino: str, porta_guarda: int) -> str:
+    """Reescreve redirects absolutos da aplicação para a origem protegida."""
+    local = urllib.parse.urlsplit(valor)
+    if not local.netloc:
+        return valor
+    if not local.scheme:
+        local = local._replace(scheme=esquema_destino)
+    try:
+        mesma_origem = _origem_url(urllib.parse.urlunsplit(local)) == origem_destino
+    except ValueError:
+        return valor
+    if not mesma_origem:
+        return valor
+    return urllib.parse.urlunsplit((
+        "http", f"127.0.0.1:{porta_guarda}",
+        local.path, local.query, local.fragment))
+
+
+def _ler_corpo_chunked(arquivo: Any) -> bytes:
+    """Decodifica o enquadramento HTTP chunked de um fluxo binário."""
+    partes: list[bytes] = []
+    while True:
+        linha = arquivo.readline(8192)
+        tamanho_hex = linha.split(b";", 1)[0].strip()
+        try:
+            tamanho = int(tamanho_hex, 16)
+        except ValueError as exc:
+            raise ValueError("chunk inválido") from exc
+        if tamanho < 0:
+            raise ValueError("chunk inválido")
+        if tamanho == 0:
+            while arquivo.readline(8192) not in (b"\r\n", b"\n", b""):
+                pass
+            return b"".join(partes)
+        dados = arquivo.read(tamanho)
+        if len(dados) != tamanho or arquivo.read(2) != b"\r\n":
+            raise ValueError("chunk truncado")
+        partes.append(dados)
 
 
 def _trocar_origem(texto: str, url: str, url_qa: str) -> str:
@@ -7776,7 +7818,15 @@ def _guarda_local_qa(destino: str,
         protocol_version = "HTTP/1.1"
 
         def _corpo(self) -> bytes:
-            """Corpo da requisição, lido pelo Content-Length."""
+            """Lê o corpo por Content-Length ou decodifica Transfer-Encoding."""
+            transferencias = [
+                parte.strip().lower()
+                for parte in self.headers.get("Transfer-Encoding", "").split(",")
+                if parte.strip()]
+            if transferencias:
+                if transferencias != ["chunked"]:
+                    raise ValueError("Transfer-Encoding não suportado")
+                return _ler_corpo_chunked(self.rfile)
             try:
                 tamanho = int(self.headers.get("Content-Length") or 0)
             except (TypeError, ValueError):
@@ -7806,7 +7856,12 @@ def _guarda_local_qa(destino: str,
             """Bloqueia pagamento ou repassa a requisição ao destino."""
             metodo, caminho = self.command, self.path
             if _guarda_bloqueia(metodo, caminho, extra):
-                self._corpo()  # lê e descarta para o cliente não travar
+                try:
+                    self._corpo()  # lê e descarta para o cliente não travar
+                except (OSError, ValueError):
+                    self.close_connection = True
+                    self._responder(400, b"corpo invalido")
+                    return
                 with trava_bloqueados:
                     if len(bloqueados) < 50:
                         bloqueados.append(f"{metodo} {caminho}"[:200])
@@ -7816,7 +7871,12 @@ def _guarda_local_qa(destino: str,
                     b"proibido ao QA",
                     [("Content-Type", "text/plain; charset=utf-8")])
                 return
-            corpo = self._corpo()
+            try:
+                corpo = self._corpo()
+            except (OSError, ValueError):
+                self.close_connection = True
+                self._responder(400, b"corpo invalido")
+                return
             cabecalhos: dict[str, str] = {}
             for nome, valor in self.headers.items():
                 minusculo = nome.lower()
@@ -7846,10 +7906,10 @@ def _guarda_local_qa(destino: str,
                 minusculo = nome.lower()
                 if minusculo in _HOP_BY_HOP or minusculo == "content-length":
                     continue
-                if (minusculo == "location"
-                        and valor.startswith(origem_destino)):
-                    valor = (f"http://127.0.0.1:{porta_guarda}"
-                             + valor[len(origem_destino):])
+                if minusculo == "location":
+                    valor = _location_na_guarda(
+                        valor, origem_destino, partes_destino.scheme,
+                        porta_guarda)
                 devolvidos.append((nome, valor))
             self._responder(status, dados, devolvidos)
 
@@ -8027,6 +8087,13 @@ def _violacao_qa(local: dict | None,
     return linhas
 
 
+def _acumular_avisos_qa(avisos: list[str], texto: str) -> None:
+    """Preserva avisos de toda tentativa do QA sem duplicatas."""
+    for aviso in interpretar_qa(texto).get("avisos", []):
+        if aviso not in avisos:
+            avisos.append(aviso)
+
+
 def _avisar_violacao(sha: str, linhas: list[str]) -> None:
     """Loga e notifica a violação do QA, se houver alguma linha."""
     if not linhas:
@@ -8174,7 +8241,9 @@ def _executar_qa_agente(sha: str, topo: str, roteiro: str, origem: str,
     tmp = tempfile.mkdtemp(prefix="revisor-qa-")
     cmd = comando("REVISOR_CMD_QA", "claude-ask --mode qa --model haiku")
     reserva_tentado = False
+    avisos_tentativas: list[str] = []
     codigo, saida = chamar_comando(cmd, tmp, [prompt], qa_timeout_s())
+    _acumular_avisos_qa(avisos_tentativas, saida)
     if codigo == 75:
         # Sem cota no agente principal: tenta o reserva antes de desistir.
         cmd2 = comando("REVISOR_CMD_QA2", "codex-ask --mode qa")
@@ -8183,16 +8252,17 @@ def _executar_qa_agente(sha: str, topo: str, roteiro: str, origem: str,
             reserva_tentado = True
             codigo, saida = chamar_comando(cmd2, tmp, [prompt],
                                            qa_timeout_s())
+            _acumular_avisos_qa(avisos_tentativas, saida)
     if codigo == 75:
         shutil.rmtree(tmp, ignore_errors=True)
-        violacao = _violacao_qa(local, None)
+        violacao = _violacao_qa(local, {"avisos": avisos_tentativas})
         _avisar_violacao(sha, violacao)
         return _qa_sem_veredito(sha, "INDISPONIVEL",
                                 "QA sem cota (exit 75)", aceite,
                                 [*(extras or []), *violacao])
     if codigo != 0:
         shutil.rmtree(tmp, ignore_errors=True)
-        violacao = _violacao_qa(local, None)
+        violacao = _violacao_qa(local, {"avisos": avisos_tentativas})
         _avisar_violacao(sha, violacao)
         return _qa_sem_veredito(sha, "INDISPONIVEL",
                                 f"comando do QA falhou (exit {codigo})",
@@ -8205,8 +8275,10 @@ def _executar_qa_agente(sha: str, topo: str, roteiro: str, origem: str,
             log("qa: resposta sem veredito; tentando o reserva")
             cod2, saida2 = chamar_comando(cmd2, tmp, [prompt],
                                           qa_timeout_s())
+            _acumular_avisos_qa(avisos_tentativas, saida2)
             if cod2 == 0:
                 saida, interp = saida2, interpretar_qa(saida2)
+    interp["avisos"] = avisos_tentativas
     veredito_ia = interp["veredito"]
     achados = interp["achados"]
     estados: list[tuple[dict, str]] = [(a, "NAO_VERIFICADO") for a in achados]

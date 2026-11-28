@@ -667,6 +667,24 @@ def _pedir(porta: int, metodo: str, caminho: str,
         conexao.close()
 
 
+def _pedir_chunked(porta: int, caminho: str,
+                   corpo: bytes) -> tuple[int, bytes, dict[str, str]]:
+    """Envia POST HTTP/1.1 com corpo chunked sem decodificá-lo no cliente."""
+    import http.client
+
+    conexao = http.client.HTTPConnection("127.0.0.1", porta, timeout=10)
+    try:
+        conexao.putrequest("POST", caminho)
+        conexao.putheader("Transfer-Encoding", "chunked")
+        conexao.endheaders()
+        conexao.send(f"{len(corpo):X}\r\n".encode() + corpo + b"\r\n0\r\n\r\n")
+        resposta = conexao.getresponse()
+        dados = resposta.read()
+        return resposta.status, dados, dict(resposta.getheaders())
+    finally:
+        conexao.close()
+
+
 def test_guarda_bloqueia_pagamento_e_repassa_o_resto() -> None:
     """POST de pagamento vira 403 sem chegar ao app; o resto é repassado."""
     import socket
@@ -687,6 +705,11 @@ def test_guarda_bloqueia_pagamento_e_repassa_o_resto() -> None:
                 porta_guarda, "POST", "/api/reservar", payload)
             assert status == 200
             assert estado["corpo_reserva"] == payload
+            chunked = b'{"chunked": true}'
+            status, _corpo, _cab = _pedir_chunked(
+                porta_guarda, "/api/reservar", chunked)
+            assert status == 200
+            assert estado["corpo_reserva"] == chunked
             status, _corpo, _cab = _pedir(porta_guarda, "GET", "/checkout")
             assert status == 200
             assert guarda["bloqueados"] == ["POST /api/pagar"]
@@ -761,6 +784,16 @@ def test_interpretar_qa_le_aviso() -> None:
         "AVISO: nenhum. Observação: li o código\nAVISO: N/A\n"
         "AVISO: nada a declarar\nQA: APROVADO\n")
     assert vazio["avisos"] == []
+
+
+def test_avisos_qa_sao_acumulados_entre_tentativas() -> None:
+    avisos: list[str] = []
+    mod._acumular_avisos_qa(avisos, "AVISO: tentativa anterior falhou\n")
+    mod._acumular_avisos_qa(
+        avisos, "AVISO: tentativa anterior falhou\nAVISO: segunda tentativa\n")
+    assert avisos == ["tentativa anterior falhou", "segunda tentativa"]
+    assert mod._violacao_qa(None, {"avisos": avisos}) == [
+        "AVISO: tentativa anterior falhou", "AVISO: segunda tentativa"]
 
 
 _APP_QA_PAGAMENTO = (
@@ -842,6 +875,21 @@ def test_com_origem_sem_porta_preserva_caminho() -> None:
         "http://localhost/app?x=1",
         "http://127.0.0.1:19000") == "http://127.0.0.1:19000/app?x=1"
     assert mod._origem_url("http://[::1]:18000/") == "http://[::1]:18000"
+
+
+def test_location_sem_porta_e_relativa_ao_protocolo_fica_na_guarda() -> None:
+    origem = "http://localhost:80"
+    for location in ("http://localhost/checkout", "//localhost/checkout"):
+        assert mod._location_na_guarda(
+            location, origem, "http", 19000
+        ) == "http://127.0.0.1:19000/checkout"
+
+
+def test_decodifica_corpo_chunked() -> None:
+    import io
+
+    corpo = b"4;ext=x\r\ntest\r\n3\r\n123\r\n0\r\nX-Trailer: ok\r\n\r\n"
+    assert mod._ler_corpo_chunked(io.BytesIO(corpo)) == b"test123"
 
 
 def test_trocar_origem_sem_porta_e_sem_estragar_outra_porta() -> None:
@@ -958,7 +1006,7 @@ def test_violacao_do_verificador_entra_no_relatorio(
 def test_violacao_em_qa_que_falha(
         repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         sem_espera: None) -> None:
-    """QA que paga e sai com erro ainda deixa a violação no relatório."""
+    """Avisos sobrevivem a retry e QA com erro registra a violação."""
     porta = _porta_livre()
     contador = tmp_path / "pagamentos.txt"
     _commit(repo, {"app_qa.py": _APP_QA_PAGAMENTO}, "feat: app local")
@@ -967,12 +1015,18 @@ def test_violacao_em_qa_que_falha(
     _git(repo, "config", "revisor.qaCorrigir", "false")
     monkeypatch.setenv("REVISOR_QA_LOCAL_TIMEOUT", "20")
     monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+    notificacoes: list[str] = []
+    monkeypatch.setattr(mod, "notificar",
+                        lambda _titulo, texto: notificacoes.append(texto))
     monkeypatch.setenv("REVISOR_CMD_QA", _stub(
         tmp_path / "qa.sh",
         "URL=$(printf '%s\\n' \"$3\" | sed -n 's/^LOCAL_URL: //p' "
         "| head -n1)\n"
         'curl -s -X POST "$URL/api/pagar" > /dev/null\n'
-        "exit 1\n"))
+        'echo "AVISO: tentativa anterior chamou pagar"\n'
+        "exit 75\n"))
+    monkeypatch.setenv("REVISOR_CMD_QA2", _stub(
+        tmp_path / "qa2.sh", "exit 1\n"))
 
     assert mod.cmd_qa(sha) == 0
 
@@ -981,6 +1035,8 @@ def test_violacao_em_qa_que_falha(
         encoding="utf-8")
     assert "QA: INDISPONIVEL" in relatorio
     assert "VIOLAÇÃO: o QA tentou 1" in relatorio
+    assert "AVISO: tentativa anterior chamou pagar" in relatorio
+    assert any("tentativa anterior chamou pagar" in n for n in notificacoes)
 
 
 def test_violacao_com_verificador_indisponivel(
