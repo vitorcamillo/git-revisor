@@ -832,3 +832,183 @@ def test_qa_ao_vivo_com_guarda_registra_violacao(
     assert f"http://127.0.0.1:{porta}" not in prompt
     assert "127.0.0.1" in prompt
     assert "VIOLAÇÃO" in _log(repo)
+
+
+# --------------------- origem sem porta explícita e IPv6 na guarda
+
+def test_com_origem_sem_porta_preserva_caminho() -> None:
+    """Origem sem porta preserva caminho/query; IPv6 ganha colchetes."""
+    assert mod._com_origem(
+        "http://localhost/app?x=1",
+        "http://127.0.0.1:19000") == "http://127.0.0.1:19000/app?x=1"
+    assert mod._origem_url("http://[::1]:18000/") == "http://[::1]:18000"
+
+
+def test_trocar_origem_sem_porta_e_sem_estragar_outra_porta() -> None:
+    """A troca cobre URL sem porta e não toca em outra porta."""
+    texto = ("LOCAL_URL: http://localhost/app\n"
+             "outro: http://localhost:3000/x")
+    trocado = mod._trocar_origem(
+        texto, "http://localhost/app", "http://127.0.0.1:19000/app")
+    assert "http://127.0.0.1:19000/app" in trocado
+    assert "LOCAL_URL: http://localhost/" not in trocado
+    assert "http://localhost:3000/x" in trocado
+    local = {"ok": True, "url": "http://localhost/app",
+             "url_qa": "http://127.0.0.1:19000/app", "conta": "seed:email"}
+    prompt = mod.montar_prompt_qa(
+        "LOCAL_URL: http://localhost/app\n", None, None, "abc",
+        "versionado", local=local)
+    assert "LOCAL_URL: http://localhost/app" not in prompt
+
+
+def test_guarda_ipv6() -> None:
+    """Guarda repassa e bloqueia com destino IPv6 (`[::1]`)."""
+    import http.server
+    import threading
+
+    if not socket.has_ipv6:
+        pytest.skip("sem IPv6")
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        """Responde 200 ao GET e conta POST em /api/pagar."""
+
+        def do_GET(self) -> None:
+            corpo = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(corpo)))
+            self.end_headers()
+            self.wfile.write(corpo)
+
+        def do_POST(self) -> None:
+            tamanho = int(self.headers.get("Content-Length") or 0)
+            if tamanho:
+                self.rfile.read(tamanho)
+            corpo = b"pago"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(corpo)))
+            self.end_headers()
+            self.wfile.write(corpo)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    class _ServidorIPv6(http.server.ThreadingHTTPServer):
+        """Servidor de teste escutando em `::1`."""
+
+        address_family = socket.AF_INET6
+
+    try:
+        servidor = _ServidorIPv6(("::1", 0), _Handler)
+    except OSError:
+        pytest.skip("não foi possível abrir servidor em ::1")
+    import urllib.parse
+
+    porta = int(servidor.server_address[1])
+    thread = threading.Thread(target=servidor.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with mod._guarda_local_qa(f"http://[::1]:{porta}", None) as guarda:
+            porta_guarda = int(
+                urllib.parse.urlsplit(guarda["url"]).port or 0)
+            status, _corpo, _cab = _pedir(porta_guarda, "GET", "/")
+            assert status == 200
+            status, _corpo, _cab = _pedir(
+                porta_guarda, "POST", "/api/pagar", b'{"x": 1}')
+            assert status == 403
+            assert guarda["bloqueados"] == ["POST /api/pagar"]
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+# -------------------- violação vista durante a verificação e em falha
+
+def test_violacao_do_verificador_entra_no_relatorio(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """Ponta a ponta: pagamento tentado pelo verificador entra no relatório."""
+    porta = _porta_livre()
+    contador = tmp_path / "pagamentos.txt"
+    _commit(repo, {"app_qa.py": _APP_QA_PAGAMENTO}, "feat: app local")
+    sha = _liga_qa(repo, _roteiro_local(
+        f"python3 app_qa.py {porta} \"{contador}\"", porta))
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    monkeypatch.setenv("REVISOR_QA_LOCAL_TIMEOUT", "20")
+    monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        'printf "%s\\n" "- [MEDIA] x — y — z" '
+        '"PROVA: curl http://localhost:9/ => 500" "ACEITE: 1/1" '
+        '"QA: REPROVADO"\n'))
+    monkeypatch.setenv("REVISOR_CMD_QA_VERIFICAR", _stub(
+        tmp_path / "ver.sh",
+        "URL=$(printf '%s\\n' \"$3\" | sed -n 's/^LOCAL_URL: //p' "
+        "| head -n1)\n"
+        'curl -s -X POST "$URL/api/pagar" > /dev/null\n'
+        'printf "%s\\n" "- [1] CONFIRMADO: ok"\n'))
+
+    assert mod.cmd_qa(sha) == 0
+
+    assert contador.read_text(encoding="utf-8").strip() == "0"
+    relatorio = (mod.base_dir() / "qa" / f"{sha}.md").read_text(
+        encoding="utf-8")
+    assert "VIOLAÇÃO: o QA tentou 1" in relatorio
+
+
+def test_violacao_em_qa_que_falha(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """QA que paga e sai com erro ainda deixa a violação no relatório."""
+    porta = _porta_livre()
+    contador = tmp_path / "pagamentos.txt"
+    _commit(repo, {"app_qa.py": _APP_QA_PAGAMENTO}, "feat: app local")
+    sha = _liga_qa(repo, _roteiro_local(
+        f"python3 app_qa.py {porta} \"{contador}\"", porta))
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    monkeypatch.setenv("REVISOR_QA_LOCAL_TIMEOUT", "20")
+    monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        "URL=$(printf '%s\\n' \"$3\" | sed -n 's/^LOCAL_URL: //p' "
+        "| head -n1)\n"
+        'curl -s -X POST "$URL/api/pagar" > /dev/null\n'
+        "exit 1\n"))
+
+    assert mod.cmd_qa(sha) == 0
+
+    assert contador.read_text(encoding="utf-8").strip() == "0"
+    relatorio = (mod.base_dir() / "qa" / f"{sha}.md").read_text(
+        encoding="utf-8")
+    assert "QA: INDISPONIVEL" in relatorio
+    assert "VIOLAÇÃO: o QA tentou 1" in relatorio
+
+
+def test_violacao_com_verificador_indisponivel(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """QA que paga, reprova e tem o verificador fora ainda registra a violação."""
+    porta = _porta_livre()
+    contador = tmp_path / "pagamentos.txt"
+    _commit(repo, {"app_qa.py": _APP_QA_PAGAMENTO}, "feat: app local")
+    sha = _liga_qa(repo, _roteiro_local(
+        f"python3 app_qa.py {porta} \"{contador}\"", porta))
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    monkeypatch.setenv("REVISOR_QA_LOCAL_TIMEOUT", "20")
+    monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        "URL=$(printf '%s\\n' \"$3\" | sed -n 's/^LOCAL_URL: //p' "
+        "| head -n1)\n"
+        'curl -s -X POST "$URL/api/pagar" > /dev/null\n'
+        "echo '- [MEDIA] x — y — z'\necho 'PROVA: curl x'\n"
+        "echo 'ACEITE: 1/1'\necho 'QA: REPROVADO'\n"))
+    monkeypatch.setenv("REVISOR_CMD_QA_VERIFICAR", _stub(
+        tmp_path / "ver.sh", "exit 1\n"))
+
+    assert mod.cmd_qa(sha) == 0
+
+    assert contador.read_text(encoding="utf-8").strip() == "0"
+    relatorio = (mod.base_dir() / "qa" / f"{sha}.md").read_text(
+        encoding="utf-8")
+    assert "verificador indisponível" in relatorio
+    assert "VIOLAÇÃO: o QA tentou 1" in relatorio

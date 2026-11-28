@@ -6967,8 +6967,7 @@ def montar_prompt_qa(roteiro: str | None, armadilhas: str | None,
     roteiro é trocada pela origem da guarda.
     """
     if roteiro and local and local.get("url_qa") and local.get("url"):
-        roteiro = roteiro.replace(_origem_url(local["url"]),
-                                  _origem_url(local["url_qa"]))
+        roteiro = _trocar_origem(roteiro, local["url"], local["url_qa"])
     if origem == "local":
         linha_roteiro = ("Roteiro local (texto completo abaixo; não "
                          "procure arquivo de roteiro; é "
@@ -7097,8 +7096,7 @@ def montar_prompt_verificacao(achados: list[dict],
     da guarda.
     """
     if roteiro and local and local.get("url_qa") and local.get("url"):
-        roteiro = roteiro.replace(_origem_url(local["url"]),
-                                  _origem_url(local["url_qa"]))
+        roteiro = _trocar_origem(roteiro, local["url"], local["url_qa"])
     linhas = [
         "Você é o verificador independente do QA cliente. Para cada "
         "achado abaixo, com a prova dada, tente reproduzir usando só os "
@@ -7510,6 +7508,8 @@ def _origem_url(url: str) -> str:
     """Origem completa (scheme://host:porta) da URL, com porta padrão."""
     partes = urllib.parse.urlsplit(url)
     host = partes.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
     porta = partes.port
     if porta is None:
         porta = 443 if partes.scheme == "https" else 80
@@ -7518,11 +7518,26 @@ def _origem_url(url: str) -> str:
 
 def _com_origem(url: str, nova_url: str) -> str:
     """URL com a origem trocada pela de `nova_url`, mantendo o caminho."""
-    origem = _origem_url(url)
-    nova = _origem_url(nova_url)
-    if url.startswith(origem):
-        return nova + url[len(origem):]
-    return nova
+    partes = urllib.parse.urlsplit(url)
+    nova = urllib.parse.urlsplit(_origem_url(nova_url))
+    return urllib.parse.urlunsplit(
+        (nova.scheme, nova.netloc, partes.path, partes.query,
+         partes.fragment))
+
+
+def _trocar_origem(texto: str, url: str, url_qa: str) -> str:
+    """Troca no texto a origem de `url` (como escrita e normalizada).
+
+    A origem como escrita cobre a URL sem porta explícita; a normalizada
+    cobre a forma `scheme://host:porta`. O lookahead evita estragar outra
+    porta que comece com a origem real (`http://localhost:3000`).
+    """
+    partes = urllib.parse.urlsplit(url)
+    destino = _origem_url(url_qa)
+    for origem in (f"{partes.scheme}://{partes.netloc}", _origem_url(url)):
+        if origem:
+            texto = re.sub(re.escape(origem) + r"(?![:\d])", destino, texto)
+    return texto
 
 
 def interpretar_local_qa(roteiro: str | None) -> dict | None:
@@ -7750,7 +7765,8 @@ def _guarda_local_qa(destino: str,
     porta = partes_destino.port
     if porta is None:
         porta = 443 if partes_destino.scheme == "https" else 80
-    origem_destino = f"{partes_destino.scheme}://{host}:{porta}"
+    origem_destino = _origem_url(destino)
+    host_cabecalho = f"[{host}]" if ":" in host else host
     bloqueados: list[str] = []
     trava_bloqueados = threading.Lock()
 
@@ -7807,7 +7823,7 @@ def _guarda_local_qa(destino: str,
                 if minusculo in _HOP_BY_HOP or minusculo == "host":
                     continue
                 cabecalhos[nome] = valor
-            cabecalhos["Host"] = f"{host}:{porta}"
+            cabecalhos["Host"] = f"{host_cabecalho}:{porta}"
             try:
                 conexao = http.client.HTTPConnection(host, porta, timeout=60)
                 try:
@@ -7996,6 +8012,32 @@ def _qa_acrescentar_repo(nome: str, linha: str, topo: str) -> None:
         log(f"qa: não consegui gravar {nome}: {exc}")
 
 
+def _violacao_qa(local: dict | None,
+                 interp: dict | None) -> list[str]:
+    """Linhas de violação do QA: pagamentos bloqueados e avisos confessados."""
+    bloqueados = ((local or {}).get("guarda") or {}).get("bloqueados") or []
+    linhas: list[str] = []
+    if bloqueados:
+        linhas.append(
+            f"VIOLAÇÃO: o QA tentou {len(bloqueados)} ação(ões) de "
+            "pagamento, bloqueadas pela guarda: "
+            + ", ".join(bloqueados[:5]))
+    for aviso in (interp or {}).get("avisos") or []:
+        linhas.append(f"AVISO: {aviso}")
+    return linhas
+
+
+def _avisar_violacao(sha: str, linhas: list[str]) -> None:
+    """Loga e notifica a violação do QA, se houver alguma linha."""
+    if not linhas:
+        return
+    resumo = " | ".join(linhas)
+    log(f"qa: VIOLAÇÃO {sha7(sha)} {resumo}"[:1000])
+    notificar("QA cliente",
+              f"VIOLAÇÃO {sha7(sha)}: {resumo[:300]} "
+              "veja .git/revisor/qa/")
+
+
 def _qa_sem_veredito(sha: str, veredito: str, motivo: str,
                      aceite: str | None = None,
                      extras: list[str] | None = None) -> int:
@@ -8143,13 +8185,18 @@ def _executar_qa_agente(sha: str, topo: str, roteiro: str, origem: str,
                                            qa_timeout_s())
     if codigo == 75:
         shutil.rmtree(tmp, ignore_errors=True)
+        violacao = _violacao_qa(local, None)
+        _avisar_violacao(sha, violacao)
         return _qa_sem_veredito(sha, "INDISPONIVEL",
-                                "QA sem cota (exit 75)", aceite, extras)
+                                "QA sem cota (exit 75)", aceite,
+                                [*(extras or []), *violacao])
     if codigo != 0:
         shutil.rmtree(tmp, ignore_errors=True)
+        violacao = _violacao_qa(local, None)
+        _avisar_violacao(sha, violacao)
         return _qa_sem_veredito(sha, "INDISPONIVEL",
                                 f"comando do QA falhou (exit {codigo})",
-                                aceite, extras)
+                                aceite, [*(extras or []), *violacao])
     interp = interpretar_qa(saida)
     if interp["veredito"] not in ("APROVADO", "REPROVADO"):
         # Resposta fora do contrato: uma segunda chance com o outro agente.
@@ -8160,23 +8207,6 @@ def _executar_qa_agente(sha: str, topo: str, roteiro: str, origem: str,
                                           qa_timeout_s())
             if cod2 == 0:
                 saida, interp = saida2, interpretar_qa(saida2)
-    bloqueados = ((local or {}).get("guarda") or {}).get("bloqueados") or []
-    avisos = interp.get("avisos") or []
-    violacao: list[str] = []
-    if bloqueados:
-        violacao.append(
-            f"VIOLAÇÃO: o QA tentou {len(bloqueados)} ação(ões) de "
-            "pagamento, bloqueadas pela guarda: "
-            + ", ".join(bloqueados[:5]))
-    for aviso in avisos:
-        violacao.append(f"AVISO: {aviso}")
-    if violacao:
-        extras = [*(extras or []), *violacao]
-        resumo = " | ".join(violacao)
-        log(f"qa: VIOLAÇÃO {sha7(sha)} {resumo}"[:1000])
-        notificar("QA cliente",
-                  f"VIOLAÇÃO {sha7(sha)}: {resumo[:300]} "
-                  "veja .git/revisor/qa/")
     veredito_ia = interp["veredito"]
     achados = interp["achados"]
     estados: list[tuple[dict, str]] = [(a, "NAO_VERIFICADO") for a in achados]
@@ -8184,11 +8214,13 @@ def _executar_qa_agente(sha: str, topo: str, roteiro: str, origem: str,
         shutil.rmtree(tmp, ignore_errors=True)
         motivo = "QA não deu veredito APROVADO/REPROVADO"
         resposta = (saida or "").strip()[-1500:]
+        violacao = _violacao_qa(local, interp)
+        _avisar_violacao(sha, violacao)
         _gravar_relatorio_qa(
             sha, veredito_ia,
             motivo + (f"\n\nResposta do agente (final):\n{resposta}"
                       if resposta else "\n\nO agente não respondeu nada."),
-            interp["aceite"] or aceite, [], extras)
+            interp["aceite"] or aceite, [], [*(extras or []), *violacao])
         log(f"qa: {veredito_ia} {sha7(sha)} {motivo}")
         return 0
     confirmados: list[bool] = [False] * len(achados)
@@ -8206,13 +8238,16 @@ def _executar_qa_agente(sha: str, topo: str, roteiro: str, origem: str,
             shutil.rmtree(tmp_ver, ignore_errors=True)
         shutil.rmtree(tmp, ignore_errors=True)
         if codigo_ver != 0:
+            violacao = _violacao_qa(local, interp)
+            _avisar_violacao(sha, violacao)
             relatorio = _gravar_relatorio_qa(
                 sha, "INDISPONIVEL",
                 ("verificador indisponível "
                  f"(exit {codigo_ver}); achados sem confirmação"
                  + (f"\nCOBERTO: {interp['coberto']}"
                     if interp.get("coberto") else "")),
-                interp["aceite"] or aceite, estados, extras)
+                interp["aceite"] or aceite, estados,
+                [*(extras or []), *violacao])
             log(f"qa: INDISPONIVEL {sha7(sha)} verificador indisponível")
             return 0
         confirmados = interpretar_verificacao(saida_ver, len(achados))
@@ -8239,13 +8274,16 @@ def _executar_qa_agente(sha: str, topo: str, roteiro: str, origem: str,
             "baixa.md",
             f"- [{sha7(sha)}] {achado['titulo']} — PROVA: {achado['prova']}")
     veredito = "REPROVADO" if graves else "APROVADO"
+    violacao = _violacao_qa(local, interp)
+    _avisar_violacao(sha, violacao)
     relatorio = _gravar_relatorio_qa(
         sha, veredito,
         (f"{len(graves)} achado(s) confirmado(s) ALTA/MEDIA"
          if graves else "nenhum achado confirmado ALTA/MEDIA")
         + (f"\nCOBERTO: {interp['coberto']}" if interp.get("coberto")
            else ""),
-        interp["aceite"] or aceite, estados, extras)
+        interp["aceite"] or aceite, estados,
+        [*(extras or []), *violacao])
     log(f"qa: {veredito} {sha7(sha)} "
         f"{len(graves)} grave(s), {len(baixas)} baixa(s)")
     if veredito == "REPROVADO":
