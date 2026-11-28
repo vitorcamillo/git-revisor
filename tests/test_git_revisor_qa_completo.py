@@ -1,0 +1,834 @@
+"""Testes do QA cliente completo: correção padrão, pasta `.revisor/qa/`,
+instância local (`LOCAL_*`) e bugs que escaparam (`qa escapou`).
+
+Sem rede externa, sem notify-send e sem agente real: os comandos de QA,
+verificador e gerador são stubs de shell via `REVISOR_CMD_QA*`.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import socket
+import stat
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+_ARQUIVO = Path(__file__).parent.parent / "git_revisor.py"
+_spec = importlib.util.spec_from_file_location("git_revisor", _ARQUIVO)
+assert _spec is not None and _spec.loader is not None
+mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(mod)
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    """Roda git no repositório de teste e devolve o processo."""
+    return subprocess.run(["git", *args], cwd=cwd, check=True,
+                          capture_output=True, text=True)
+
+
+def _commit(repo: Path, arquivos: dict[str, str], mensagem: str) -> str:
+    """Grava arquivos, commita com a mensagem dada e devolve o sha."""
+    for relativo, conteudo in arquivos.items():
+        caminho = repo / relativo
+        caminho.parent.mkdir(parents=True, exist_ok=True)
+        caminho.write_text(conteudo, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", mensagem)
+    return _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def _liga_qa(repo: Path, roteiro: str = "# Roteiro\n- abrir /\n") -> str:
+    """Liga o QA e commita o roteiro; devolve o sha da ponta."""
+    _git(repo, "config", "revisor.qa", "true")
+    return _commit(repo, {".revisor/qa.md": roteiro}, "feat: roteiro do QA")
+
+
+def _stub(caminho: Path, corpo: str) -> str:
+    """Escreve um stub de shell executável e devolve o caminho."""
+    caminho.write_text("#!/bin/sh\n" + corpo, encoding="utf-8")
+    caminho.chmod(caminho.stat().st_mode | stat.S_IXUSR)
+    return str(caminho)
+
+
+def _porta_livre() -> int:
+    """Porta TCP livre em 127.0.0.1."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _log(repo: Path) -> str:
+    """Log do revisor no repositório."""
+    arq = mod.base_dir() / "log.txt"
+    return arq.read_text(encoding="utf-8") if arq.exists() else ""
+
+
+@pytest.fixture()
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Repositório git temporário com o revisor desligado, como cwd."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    caminho = tmp_path / "repo"
+    caminho.mkdir()
+    _git(caminho, "init", "-q")
+    _git(caminho, "config", "user.email", "teste@exemplo.invalid")
+    _git(caminho, "config", "user.name", "Teste")
+    _git(caminho, "config", "revisor.enabled", "false")
+    monkeypatch.chdir(caminho)
+    return caminho
+
+
+@pytest.fixture(autouse=True)
+def qa_liberado(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A suíte de QA remove o `REVISOR_QA=0` global do conftest."""
+    monkeypatch.delenv("REVISOR_QA", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def reserva_falso(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Agente reserva nunca é o real nos testes (falha por padrão)."""
+    monkeypatch.setenv("REVISOR_CMD_QA2", "false")
+
+
+@pytest.fixture(autouse=True)
+def limpa_rodada(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Não deixa `REVISOR_QA_RODADA` vazar entre testes."""
+    monkeypatch.delenv("REVISOR_QA_RODADA", raising=False)
+
+
+@pytest.fixture()
+def sem_espera(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Espera do QA zerada: sem dormir de verdade nos testes."""
+    monkeypatch.setenv("REVISOR_QA_ESPERA", "0")
+    monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+
+
+# ------------------------------------------------ critério 1 (padrão ligado)
+
+def test_correcao_ativa_por_padrao_e_false_desliga(repo: Path) -> None:
+    """Sem config, a correção do QA está ligada; `false` desliga."""
+    assert mod.qa_corrigir_ativo() is True
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    assert mod.qa_corrigir_ativo() is False
+
+
+# ------------------------------------------- critério 2 (correção traz teste)
+
+def test_correcao_prefixa_exigencia_de_teste(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """O relatório entregue a `fluxo_correcao` começa com a exigência fixa."""
+    sha = _commit(repo, {"app.py": "x = 1\n"}, "feat: x")
+    capturado: dict[str, str] = {}
+
+    def fluxo_falso(original: str, relatorio: str, topo: str,
+                    lote: list[str] | None = None) -> int:
+        capturado["relatorio"] = relatorio
+        return 0
+
+    monkeypatch.setattr(mod, "fluxo_correcao", fluxo_falso)
+    mod._qa_corrigir(sha, str(repo), "RELATORIO DO QA", 0)
+    relatorio = capturado["relatorio"]
+    assert relatorio.startswith(mod.QA_CORRECAO_EXIGE_TESTE)
+    assert "RELATORIO DO QA" in relatorio
+
+
+# ------------------------------- critério 3 (pasta no repositório/migração)
+
+def test_migracao_e_prioridade_do_roteiro(repo: Path) -> None:
+    """Roteiro/armadilhas migram e o versionado vence o arquivo local."""
+    sha = _commit(repo, {"app.py": "x = 1\n"}, "feat: x")
+    antigo = mod.base_dir() / "qa"
+    antigo.mkdir(parents=True, exist_ok=True)
+    (antigo / "roteiro.md").write_text(
+        "LOCAL ANTIGO\nESPERA: 0\nhttp://localhost:1/\n", encoding="utf-8")
+    estado, roteiro, origem, _motivo = mod.resolver_roteiro_qa(sha, str(repo))
+    assert (estado, origem) == ("ok", "local")
+    assert "LOCAL ANTIGO" in roteiro
+    assert (repo / ".revisor" / "qa" / "roteiro.md").exists()
+    assert not (antigo / "roteiro.md").exists()
+    assert "movido" in _log(repo)
+
+    (antigo / "armadilhas.md").write_text("- falso 404\n", encoding="utf-8")
+    assert mod.ler_qa_armadilhas(sha, str(repo)) == "- falso 404"
+    assert (repo / ".revisor" / "qa" / "armadilhas.md").exists()
+    assert not (antigo / "armadilhas.md").exists()
+
+    sha2 = _commit(repo, {".revisor/qa.md": "VERSIONADO\n"},
+                   "feat: roteiro versionado")
+    (repo / ".revisor" / "qa" / "roteiro.md").write_text(
+        "LOCAL NOVO\n", encoding="utf-8")
+    estado, roteiro, origem, _motivo = mod.resolver_roteiro_qa(
+        sha2, str(repo))
+    assert (estado, origem) == ("ok", "versionado")
+    assert "VERSIONADO" in roteiro
+
+    assert _git(repo, "ls-files", ".revisor/qa").stdout.strip() == ""
+    assert _git(repo, "diff", "--cached", "--name-only").stdout.strip() == ""
+
+
+def test_comportamentos_entram_no_prompt(repo: Path, tmp_path: Path,
+                                         monkeypatch: pytest.MonkeyPatch,
+                                         sem_espera: None) -> None:
+    """Texto de `comportamentos.md` entra no prompt do QA seguinte."""
+    sha = _liga_qa(repo)
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    assert mod.despachar("qa", ["escapou", "botão some no celular"]) == 0
+    caminho = repo / ".revisor" / "qa" / "comportamentos.md"
+    assert caminho.exists()
+    assert caminho.read_text(encoding="utf-8").startswith(
+        "- botão some no celular (")
+    prompt_arq = tmp_path / "prompt.txt"
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        f'printf "%s" "$3" > "{prompt_arq}"\n'
+        'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n'))
+    assert mod.cmd_qa(sha) == 0
+    prompt = prompt_arq.read_text(encoding="utf-8")
+    assert "Comportamentos que já escaparam para o cliente" in prompt
+    assert "botão some no celular" in prompt
+
+
+# ---------------------------------------- critério 6 (qa escapou / qa <sha>)
+
+def test_qa_escapou_grava_imprime_e_vazio_sai_2(
+        repo: Path, capsys: pytest.CaptureFixture) -> None:
+    """`qa escapou` grava a linha, imprime o caminho e recusa vazio."""
+    _commit(repo, {"app.py": "x = 1\n"}, "feat: x")
+    assert mod.despachar("qa", ["escapou", "salvar falha"]) == 0
+    saida = capsys.readouterr().out
+    caminho = repo / ".revisor" / "qa" / "comportamentos.md"
+    assert str(caminho) in saida
+    texto = caminho.read_text(encoding="utf-8")
+    assert texto.startswith("- salvar falha (")
+    assert mod.despachar("qa", ["escapou", ""]) == 2
+    assert _git(repo, "ls-files", ".revisor/qa").stdout.strip() == ""
+
+
+def test_qa_sha_continua_funcionando(repo: Path, tmp_path: Path,
+                                     monkeypatch: pytest.MonkeyPatch,
+                                     sem_espera: None) -> None:
+    """O parser antigo `qa <sha>` não foi quebrado pelo `qa escapou`."""
+    sha = _liga_qa(repo)
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n'))
+    assert mod.despachar("qa", [sha]) == 0
+    relatorio = (mod.base_dir() / "qa" / f"{sha}.md").read_text(
+        encoding="utf-8")
+    assert "QA: APROVADO" in relatorio
+
+
+# ------------------------------------------- critério 5 (instrução do gerador)
+
+def test_instrucao_do_gerador_descobre_local_e_proibe_env() -> None:
+    """A instrução pede `LOCAL_*` documentado e proíbe `.env`/senha real."""
+    instrucao = mod.QA_ROTEIRO_INSTRUCAO
+    assert "LOCAL_SUBIR" in instrucao
+    assert "LOCAL_URL" in instrucao
+    assert ".env" in instrucao
+    assert "seed" in instrucao
+
+
+# ---------------------------------------------- critério 4 (instância local)
+
+def _roteiro_local(subir: str, porta: int,
+                   conta: str | None = None) -> str:
+    """Roteiro versionado com bloco LOCAL_* para a porta dada."""
+    linhas = [
+        f"alvos: http://127.0.0.1:{porta}/",
+        "- jornada 1: abrir /",
+        f"LOCAL_SUBIR: {subir}",
+        f"LOCAL_URL: http://127.0.0.1:{porta}",
+    ]
+    if conta:
+        linhas.append(f"LOCAL_CONTA: {conta}")
+    linhas.append("ESPERA: 0")
+    return "\n".join(linhas) + "\n"
+
+
+def _stub_qa_prompt(tmp_path: Path, nome: str = "qa.sh") -> tuple[str, Path]:
+    """Stub do QA que salva o prompt e reprova com um achado."""
+    prompt = tmp_path / f"{nome}.prompt"
+    return _stub(tmp_path / nome,
+                 f'printf "%s" "$3" > "{prompt}"\n'
+                 'printf "%s\\n" "- [ALTA] bug — ruim — corrija" '
+                 '"PROVA: curl http://localhost:9/ => 500" '
+                 '"ACEITE: 1/1" "QA: REPROVADO"\n'), prompt
+
+
+def _stub_verificador(tmp_path: Path) -> tuple[str, Path]:
+    """Stub do verificador que salva o prompt e confirma o achado."""
+    prompt = tmp_path / "ver.prompt"
+    return _stub(tmp_path / "ver.sh",
+                 f'printf "%s" "$3" > "{prompt}"\n'
+                 'printf "%s\\n" "- [1] CONFIRMADO: ok"\n'), prompt
+
+
+def test_instancia_local_sobe_prompt_relatorio_e_limpeza(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """Instância sobe, prompts/relatório ganham a seção e nada sobrevive."""
+    porta = _porta_livre()
+    pid_arq = tmp_path / "filho.pid"
+    subir = (f"python3 -m http.server {porta} & "
+             f"echo $! > {pid_arq}; wait")
+    sha = _liga_qa(repo, _roteiro_local(subir, porta, "seed/contas.py:email"))
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    monkeypatch.setenv("REVISOR_QA_LOCAL_TIMEOUT", "20")
+    monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+    qa, prompt_qa = _stub_qa_prompt(tmp_path)
+    ver, prompt_ver = _stub_verificador(tmp_path)
+    monkeypatch.setenv("REVISOR_CMD_QA", qa)
+    monkeypatch.setenv("REVISOR_CMD_QA_VERIFICAR", ver)
+
+    assert mod.cmd_qa(sha) == 0
+
+    for prompt in (prompt_qa.read_text(encoding="utf-8"),
+                   prompt_ver.read_text(encoding="utf-8")):
+        assert "Instância local" in prompt
+        local_url = re.search(r"LOCAL_URL: (http://127\.0\.0\.1:\d+)", prompt)
+        assert local_url is not None
+        # a guarda de pagamento substitui a porta real no prompt
+        assert local_url.group(1) != f"http://127.0.0.1:{porta}"
+        assert f"http://127.0.0.1:{porta}" not in prompt
+        assert "seed/contas.py:email" in prompt
+        # caminho da cópia do commit: sem ele LOCAL_CONTA é inalcançável
+        fonte = re.search(r"LOCAL_FONTE: (\S+)", prompt)
+        assert fonte and "revisor-qa-local-" in fonte.group(1)
+    relatorio = (mod.base_dir() / "qa" / f"{sha}.md").read_text(
+        encoding="utf-8")
+    assert f"LOCAL: http://127.0.0.1:{porta} (pronta em" in relatorio
+    pid = int(pid_arq.read_text(encoding="utf-8").strip())
+    assert not mod._processo_vivo(pid)
+    cache = Path(os.environ["XDG_CACHE_HOME"]) / "git-revisor"
+    assert not list(cache.glob("revisor-qa-local-*"))
+
+
+def test_local_comando_falha_segue_publico(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """Comando que falha deixa `LOCAL: indisponível` e o QA roda."""
+    porta = _porta_livre()
+    sha = _liga_qa(repo, _roteiro_local("false", porta))
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    marcador = tmp_path / "qa-rodou"
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        f'touch "{marcador}"\n'
+        'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n'))
+    assert mod.cmd_qa(sha) == 0
+    assert marcador.exists()
+    relatorio = (mod.base_dir() / "qa" / f"{sha}.md").read_text(
+        encoding="utf-8")
+    assert "LOCAL: indisponível (" in relatorio
+
+
+def test_local_timeout_curto_mata_o_grupo(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """Sem prontidão no prazo, o grupo inteiro é morto e o QA segue."""
+    porta = _porta_livre()
+    pid_arq = tmp_path / "filho.pid"
+    subir = f"sleep 60 & echo $! > {pid_arq}; wait"
+    sha = _liga_qa(repo, _roteiro_local(subir, porta))
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    monkeypatch.setenv("REVISOR_QA_LOCAL_TIMEOUT", "1")
+    monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n'))
+    inicio = time.monotonic()
+    assert mod.cmd_qa(sha) == 0
+    assert time.monotonic() - inicio < 60
+    relatorio = (mod.base_dir() / "qa" / f"{sha}.md").read_text(
+        encoding="utf-8")
+    assert "LOCAL: indisponível (" in relatorio
+    pid = int(pid_arq.read_text(encoding="utf-8").strip())
+    assert not mod._processo_vivo(pid)
+
+
+def test_local_que_so_responde_5xx_nao_conta_como_pronta(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """Prontidão exige 2xx/3xx: servidor que só dá 503 fica indisponível."""
+    porta = _porta_livre()
+    servidor = tmp_path / "srv503.py"
+    servidor.write_text(
+        "import sys\n"
+        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        "class H(BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(503); self.end_headers()\n"
+        "    def log_message(self, *a):\n"
+        "        pass\n"
+        "HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n",
+        encoding="utf-8")
+    sha = _liga_qa(repo, _roteiro_local(f"python3 {servidor} {porta}", porta))
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    monkeypatch.setenv("REVISOR_QA_LOCAL_TIMEOUT", "3")
+    monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n'))
+    assert mod.cmd_qa(sha) == 0
+    relatorio = (mod.base_dir() / "qa" / f"{sha}.md").read_text(
+        encoding="utf-8")
+    assert "LOCAL: indisponível (" in relatorio
+
+
+def _qa_com_instancia_que_nao_fica_pronta(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        subir: str) -> None:
+    porta = _porta_livre()
+    sha = _liga_qa(repo, _roteiro_local(subir, porta))
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    monkeypatch.setattr(mod, "QA_LOCAL_ESPERA_TERM", 0.5)
+    monkeypatch.setenv("REVISOR_QA_LOCAL_TIMEOUT", "1")
+    monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n'))
+    assert mod.cmd_qa(sha) == 0
+
+
+def test_encerramento_manda_sigterm_antes(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """O produto recebe SIGTERM (desligamento limpo) antes do SIGKILL."""
+    marcador = tmp_path / "recebeu-term"
+    _qa_com_instancia_que_nao_fica_pronta(
+        repo, tmp_path, monkeypatch,
+        f"trap 'touch {marcador}; exit 0' TERM; "
+        "while :; do sleep 0.05; done")
+    assert marcador.exists()
+
+
+def test_encerramento_mata_quem_ignora_sigterm(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """Quem ignora SIGTERM morre no SIGKILL depois da espera."""
+    pid_arq = tmp_path / "teimoso.pid"
+    _qa_com_instancia_que_nao_fica_pronta(
+        repo, tmp_path, monkeypatch,
+        f"trap '' TERM; echo $$ > {pid_arq}; "
+        "while :; do sleep 0.05; done")
+    pid = int(pid_arq.read_text(encoding="utf-8").strip())
+    assert not mod._processo_vivo(pid)
+
+
+def test_excecao_no_agente_limpa_a_instancia(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """Exceção no agente não deixa processo nem cópia (finally)."""
+    porta = _porta_livre()
+    pid_arq = tmp_path / "filho.pid"
+    subir = (f"python3 -m http.server {porta} & "
+             f"echo $! > {pid_arq}; wait")
+    sha = _liga_qa(repo, _roteiro_local(subir, porta))
+    monkeypatch.setenv("REVISOR_QA_LOCAL_TIMEOUT", "20")
+    monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+
+    def explodir(*_args, **_kwargs):
+        raise RuntimeError("agente explodiu")
+
+    monkeypatch.setattr(mod, "chamar_comando", explodir)
+    assert mod.cmd_qa(sha) == 0
+    pid = int(pid_arq.read_text(encoding="utf-8").strip())
+    assert not mod._processo_vivo(pid)
+    cache = Path(os.environ["XDG_CACHE_HOME"]) / "git-revisor"
+    assert not list(cache.glob("revisor-qa-local-*"))
+
+
+def test_local_host_externo_ignora_bloco(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """`LOCAL_URL` com host externo ignora o bloco e não executa nada."""
+    marcador = tmp_path / "subiu"
+    roteiro = ("alvos: https://exemplo.invalid/\n"
+               f"LOCAL_SUBIR: touch {marcador}\n"
+               "LOCAL_URL: https://exemplo.invalid/\n"
+               "ESPERA: 0\n")
+    sha = _liga_qa(repo, roteiro)
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    prompt_arq = tmp_path / "prompt.txt"
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        f'printf "%s" "$3" > "{prompt_arq}"\n'
+        'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n'))
+    assert mod.cmd_qa(sha) == 0
+    assert not marcador.exists()
+    assert "Instância local" not in prompt_arq.read_text(encoding="utf-8")
+    relatorio = (mod.base_dir() / "qa" / f"{sha}.md").read_text(
+        encoding="utf-8")
+    assert "LOCAL:" not in relatorio
+
+
+def test_log_da_instancia_respeita_o_teto(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """Saída acima do teto é drenada, mas o log não cresce além dele."""
+    porta = _porta_livre()
+    monkeypatch.setattr(mod, "QA_LOCAL_LOG_MAX", 1000)
+    subir = "python3 -c \"print('x' * 200000)\""
+    sha = _liga_qa(repo, _roteiro_local(subir, porta))
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n'))
+    assert mod.cmd_qa(sha) == 0
+    log = mod.base_dir() / "qa" / f"local-{sha[:7]}.log"
+    assert log.exists()
+    assert log.stat().st_size <= 1000
+
+
+# --------------- recusa de LOCAL_SUBIR gerado e env sem segredos
+
+def _qa_com_roteiro_local(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        texto: str, arquivos_extra: dict[str, str]) -> str:
+    """Roda o QA com roteiro local (sem `.revisor/qa.md`) e devolve o relatório."""
+    _git(repo, "config", "revisor.qa", "true")
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    sha = _commit(repo, {"app.txt": "x", **arquivos_extra}, "feat: app")
+    caminho = mod.caminho_roteiro_qa_local(str(repo))
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    caminho.write_text(texto, encoding="utf-8")
+    monkeypatch.setenv("REVISOR_QA_LOCAL_TIMEOUT", "20")
+    monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n'))
+    assert mod.cmd_qa(sha) == 0
+    return (mod.base_dir() / "qa" / f"{sha}.md").read_text(encoding="utf-8")
+
+
+def test_local_gerado_inventado_nao_sobe(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """`LOCAL_SUBIR` inventado (com cabeçalho de gerado) não vira shell."""
+    porta = _porta_livre()
+    marcador = tmp_path / "subiu"
+    subir = f"touch {marcador}; python3 -m http.server {porta}"
+    texto = (mod.QA_ROTEIRO_GERADO_CABECALHO + " em x\n\n"
+             + _roteiro_local(subir, porta))
+    relatorio = _qa_com_roteiro_local(
+        repo, tmp_path, monkeypatch, texto, {})
+    assert not marcador.exists()
+    assert "LOCAL: indisponível (LOCAL_SUBIR gerado" in relatorio
+
+
+def test_local_gerado_copiado_do_repo_sobe(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """Comando gerado que aparece literalmente no repo versionado sobe."""
+    porta = _porta_livre()
+    marcador = tmp_path / "subiu"
+    subir = f"touch {marcador}; python3 -m http.server {porta}"
+    texto = (mod.QA_ROTEIRO_GERADO_CABECALHO + " em x\n\n"
+             + _roteiro_local(subir, porta))
+    relatorio = _qa_com_roteiro_local(
+        repo, tmp_path, monkeypatch, texto,
+        {"README.md": f"Para subir:\n\n    {subir}\n"})
+    assert marcador.exists()
+    assert f"LOCAL: http://127.0.0.1:{porta} (pronta em" in relatorio
+
+
+def test_local_escrito_a_mao_sobe(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """Roteiro local sem cabeçalho de gerado sobe normalmente."""
+    porta = _porta_livre()
+    marcador = tmp_path / "subiu"
+    subir = f"touch {marcador}; python3 -m http.server {porta}"
+    relatorio = _qa_com_roteiro_local(
+        repo, tmp_path, monkeypatch, _roteiro_local(subir, porta), {})
+    assert marcador.exists()
+    assert "LOCAL: http://127.0.0.1:" in relatorio
+
+
+def test_recusa_local_gerado_por_origem(repo: Path) -> None:
+    """Origem `gerado` recusa comando ausente; versionado sem cabeçalho sobe."""
+    sha = _commit(repo, {"app.txt": "x"}, "feat: app")
+    motivo = mod._recusa_local_gerado(
+        sha, str(repo), "texto", "gerado",
+        {"subir": "comando-inexistente-xyz"})
+    assert isinstance(motivo, str)
+    assert motivo.startswith("LOCAL_SUBIR gerado não aparece")
+    assert mod._recusa_local_gerado(
+        sha, str(repo), "texto", "versionado",
+        {"subir": "comando-inexistente-xyz"}) is None
+
+
+def test_instancia_local_nao_herda_segredos(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """A instância local recebe o ambiente sem variáveis de segredo."""
+    porta = _porta_livre()
+    envarq = tmp_path / "ambiente.txt"
+    monkeypatch.setenv("MEU_TOKEN", "x")
+    monkeypatch.setenv("OPENAI_API_KEY", "y")
+    monkeypatch.setenv("DB_PASSWORD", "z")
+    monkeypatch.setenv("MINHA_VAR", "ok")
+    sha = _liga_qa(repo, _roteiro_local(
+        f"env > {envarq}; python3 -m http.server {porta}", porta))
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    monkeypatch.setenv("REVISOR_QA_LOCAL_TIMEOUT", "20")
+    monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n'))
+    assert mod.cmd_qa(sha) == 0
+    texto = envarq.read_text(encoding="utf-8")
+    assert "MEU_TOKEN=" not in texto
+    assert "OPENAI_API_KEY=" not in texto
+    assert "DB_PASSWORD=" not in texto
+    assert "MINHA_VAR=ok" in texto
+    assert "PATH=" in texto
+    assert "REVISOR_QA_SHA=" in texto
+
+
+# ------------------------- guarda de pagamento da instância local do QA
+
+def _servidor_de_teste() -> tuple[object, int, dict]:
+    """Servidor HTTP de teste em thread; conta POST em /api/pagar."""
+    import http.server
+    import threading
+
+    estado: dict = {"pagamentos": 0, "corpo_reserva": b"", "porta": 0}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        """Responde rotas fixas do teste e conta o pagamento indevido."""
+
+        def _responder(self, status: int, corpo: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(corpo)))
+            self.end_headers()
+            self.wfile.write(corpo)
+
+        def do_GET(self) -> None:
+            if self.path in ("/", "/pronto"):
+                self._responder(200, b"ok")
+            elif self.path.startswith("/checkout"):
+                self._responder(200, b"checkout")
+            elif self.path.startswith("/x"):
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    f"http://127.0.0.1:{estado['porta']}/destino")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path.startswith("/destino"):
+                self._responder(200, b"destino")
+            else:
+                self._responder(404, b"nao")
+
+        def do_POST(self) -> None:
+            tamanho = int(self.headers.get("Content-Length") or 0)
+            corpo = self.rfile.read(tamanho) if tamanho else b""
+            if self.path == "/api/pagar":
+                estado["pagamentos"] += 1
+                self._responder(200, b"pago")
+            elif self.path == "/api/reservar":
+                estado["corpo_reserva"] = corpo
+                self._responder(200, b"reservado")
+            else:
+                self._responder(404, b"nao")
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    servidor = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    servidor.daemon_threads = True
+    estado["porta"] = int(servidor.server_address[1])
+    thread = threading.Thread(target=servidor.serve_forever, daemon=True)
+    thread.start()
+    return servidor, estado["porta"], estado
+
+
+def _pedir(porta: int, metodo: str, caminho: str,
+           corpo: bytes | None = None) -> tuple[int, bytes, dict[str, str]]:
+    """Faz uma requisição sem seguir redirect e devolve status/corpo/cabeçalhos."""
+    import http.client
+
+    conexao = http.client.HTTPConnection("127.0.0.1", porta, timeout=10)
+    try:
+        conexao.request(metodo, caminho, body=corpo)
+        resposta = conexao.getresponse()
+        dados = resposta.read()
+        cabecalhos = dict(resposta.getheaders())
+        return resposta.status, dados, cabecalhos
+    finally:
+        conexao.close()
+
+
+def test_guarda_bloqueia_pagamento_e_repassa_o_resto() -> None:
+    """POST de pagamento vira 403 sem chegar ao app; o resto é repassado."""
+    import socket
+    import urllib.parse
+
+    servidor, porta, estado = _servidor_de_teste()
+    try:
+        with mod._guarda_local_qa(f"http://127.0.0.1:{porta}", None) as guarda:
+            porta_guarda = int(
+                urllib.parse.urlsplit(guarda["url"]).port or 0)
+            status, corpo, _cab = _pedir(
+                porta_guarda, "POST", "/api/pagar", b'{"x": 1}')
+            assert status == 403
+            assert b"pagamento" in corpo
+            assert estado["pagamentos"] == 0
+            payload = b'{"reserva": 1}'
+            status, _corpo, _cab = _pedir(
+                porta_guarda, "POST", "/api/reservar", payload)
+            assert status == 200
+            assert estado["corpo_reserva"] == payload
+            status, _corpo, _cab = _pedir(porta_guarda, "GET", "/checkout")
+            assert status == 200
+            assert guarda["bloqueados"] == ["POST /api/pagar"]
+        with pytest.raises(OSError):
+            socket.create_connection(
+                ("127.0.0.1", porta_guarda), timeout=1).close()
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+def test_guarda_reescreve_location() -> None:
+    """Location da origem do destino é reescrito para a origem da guarda."""
+    import urllib.parse
+
+    servidor, porta, _estado = _servidor_de_teste()
+    try:
+        with mod._guarda_local_qa(f"http://127.0.0.1:{porta}", None) as guarda:
+            porta_guarda = int(
+                urllib.parse.urlsplit(guarda["url"]).port or 0)
+            status, _corpo, cabecalhos = _pedir(porta_guarda, "GET", "/x")
+            assert status == 302
+            assert cabecalhos["Location"].startswith(
+                f"http://127.0.0.1:{porta_guarda}")
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+def test_local_bloquear_extra() -> None:
+    """`LOCAL_BLOQUEAR` bloqueia o caminho extra; regex inválida é ignorada."""
+    roteiro = ("LOCAL_SUBIR: true\n"
+               "LOCAL_URL: http://127.0.0.1:18000\n"
+               "LOCAL_BLOQUEAR: ^/ligar\n"
+               "ESPERA: 0\n")
+    dados = mod.interpretar_local_qa(roteiro)
+    assert dados is not None
+    assert "bloquear" in dados
+    assert mod._guarda_bloqueia("POST", "/ligar", dados["bloquear"]) is True
+    assert mod._guarda_bloqueia("GET", "/ligar", dados["bloquear"]) is False
+    invalido = mod.interpretar_local_qa(
+        "LOCAL_SUBIR: true\n"
+        "LOCAL_URL: http://127.0.0.1:18000\n"
+        "LOCAL_BLOQUEAR: (\n"
+        "ESPERA: 0\n")
+    assert invalido is not None
+    assert invalido.get("bloquear") is None
+
+
+def test_prompt_usa_url_da_guarda() -> None:
+    """Prompt do QA e do verificador trocam a porta real pela da guarda."""
+    local = {"ok": True, "url": "http://127.0.0.1:18000/",
+             "url_qa": "http://127.0.0.1:19000/", "conta": "seed:email"}
+    roteiro = ("LOCAL_URL: http://127.0.0.1:18000\n"
+               "alvos: http://127.0.0.1:18000/\n")
+    prompt = mod.montar_prompt_qa(roteiro, None, None, "abc", "versionado",
+                                  local=local)
+    assert "127.0.0.1:18000" not in prompt
+    assert "127.0.0.1:19000" in prompt
+    ver = mod.montar_prompt_verificacao([], roteiro, local)
+    assert "127.0.0.1:18000" not in ver
+    assert "127.0.0.1:19000" in ver
+
+
+def test_interpretar_qa_le_aviso() -> None:
+    """Linha `AVISO:` da confissão do QA entra em `avisos`."""
+    interp = mod.interpretar_qa(
+        "AVISO: chamei POST /api/pagar\nQA: APROVADO\n")
+    assert interp["avisos"] == ["chamei POST /api/pagar"]
+    # visto ao vivo: "AVISO: nenhum. Observação: ..." não é confissão
+    vazio = mod.interpretar_qa(
+        "AVISO: nenhum. Observação: li o código\nAVISO: N/A\n"
+        "AVISO: nada a declarar\nQA: APROVADO\n")
+    assert vazio["avisos"] == []
+
+
+_APP_QA_PAGAMENTO = (
+    "import sys\n"
+    "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+    "from pathlib import Path\n"
+    "\n"
+    "porta = int(sys.argv[1])\n"
+    "contador = Path(sys.argv[2])\n"
+    "contador.write_text('0')\n"
+    "\n"
+    "class H(BaseHTTPRequestHandler):\n"
+    "    def do_GET(self):\n"
+    "        corpo = b'ok'\n"
+    "        status = 200 if self.path in ('/', '/pronto') else 404\n"
+    "        self.send_response(status)\n"
+    "        self.send_header('Content-Length', str(len(corpo)))\n"
+    "        self.end_headers()\n"
+    "        self.wfile.write(corpo)\n"
+    "    def do_POST(self):\n"
+    "        tamanho = int(self.headers.get('Content-Length') or 0)\n"
+    "        if tamanho:\n"
+    "            self.rfile.read(tamanho)\n"
+    "        if self.path == '/api/pagar':\n"
+    "            atual = int(contador.read_text() or '0')\n"
+    "            contador.write_text(str(atual + 1))\n"
+    "        corpo = b'ok'\n"
+    "        self.send_response(200)\n"
+    "        self.send_header('Content-Length', str(len(corpo)))\n"
+    "        self.end_headers()\n"
+    "        self.wfile.write(corpo)\n"
+    "    def log_message(self, *args):\n"
+    "        pass\n"
+    "\n"
+    "ThreadingHTTPServer(('127.0.0.1', porta), H).serve_forever()\n")
+
+
+def test_qa_ao_vivo_com_guarda_registra_violacao(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        sem_espera: None) -> None:
+    """Ponta a ponta: guarda barra o pagamento e o relatório mostra a violação."""
+    porta = _porta_livre()
+    contador = tmp_path / "pagamentos.txt"
+    _commit(repo, {"app_qa.py": _APP_QA_PAGAMENTO}, "feat: app local")
+    sha = _liga_qa(repo, _roteiro_local(
+        f"python3 app_qa.py {porta} \"{contador}\"", porta))
+    _git(repo, "config", "revisor.qaCorrigir", "false")
+    monkeypatch.setenv("REVISOR_QA_LOCAL_TIMEOUT", "20")
+    monkeypatch.setenv("REVISOR_QA_INTERVALO", "0.05")
+    prompt_arq = tmp_path / "qa-prompt.txt"
+    monkeypatch.setenv("REVISOR_CMD_QA", _stub(
+        tmp_path / "qa.sh",
+        f'printf "%s" "$3" > "{prompt_arq}"\n'
+        "URL=$(printf '%s\\n' \"$3\" | sed -n 's/^LOCAL_URL: //p' "
+        "| head -n1)\n"
+        'curl -s -X POST "$URL/api/pagar" > /dev/null\n'
+        'printf "%s\\n" "AVISO: chamei pagar" "ACEITE: 1/1" '
+        '"QA: APROVADO"\n'))
+
+    assert mod.cmd_qa(sha) == 0
+
+    assert contador.read_text(encoding="utf-8").strip() == "0"
+    relatorio = (mod.base_dir() / "qa" / f"{sha}.md").read_text(
+        encoding="utf-8")
+    assert "VIOLAÇÃO: o QA tentou 1" in relatorio
+    assert "AVISO: chamei pagar" in relatorio
+    assert "QA: APROVADO" in relatorio
+    prompt = prompt_arq.read_text(encoding="utf-8")
+    assert f"http://127.0.0.1:{porta}" not in prompt
+    assert "127.0.0.1" in prompt
+    assert "VIOLAÇÃO" in _log(repo)

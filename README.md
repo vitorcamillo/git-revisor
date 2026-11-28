@@ -129,6 +129,7 @@ Os checks determinísticos e o comportamento por repositório saem da configura�
 | `revisor.autopush` | `false` | Com `true`, empurra sozinho após aprovar ou aplicar a correção. |
 | `revisor.segundoPlano` | `false` | Com `true`, cada commit é revisado ao ser criado; senão, só no push. |
 | `revisor.qa` | `true` | Com `false`, desliga o QA cliente neste repositório. |
+| `revisor.qaCorrigir` | `true` | Com `false`, desliga a correção automática do QA. |
 | `revisor.baixoRisco` / `revisor.altoRisco` | — | Globs extras que se somam às listas internas de triagem por risco. |
 | `revisor.rodadas` | `2` | Máximo de tentativas de correção do worker. |
 
@@ -157,7 +158,33 @@ git config revisor.autopush true
 
 Após um push aprovado, o revisor pode rodar um QA que usa o produto como cliente (navegador sem janela, API, erros forçados). Ele lê os critérios `Aceite:` dos commits e devolve achados com prova; um verificador independente reexecuta as provas e só o confirmado vale. Nunca bloqueia o push e é ligado por padrão.
 
-O roteiro do QA vem, nesta ordem: `.revisor/qa.md` versionado no commit; senão `.git/revisor/qa/roteiro.md` local; senão é gerado automaticamente lendo o repositório (alvos do próprio produto, jornadas sem login, proibições e linha `ESPERA:`) e gravado nesse arquivo local. Para sobrescrever, edite o arquivo local ou commite `.revisor/qa.md` (que tem prioridade); o conteúdo gerado nunca é executado como shell. Se o repositório não tem produto usável de fora (biblioteca, script, CLI sem servidor), a geração responde `SEM_ALVO:` e o QA sai PULADO, com marcador local de 30 dias (enquanto vivo, nem dispara; `git revisor status` mostra `qa: sem alvo`).
+O roteiro do QA vem, nesta ordem: `.revisor/qa.md` versionado no commit; senão `.revisor/qa/roteiro.md` local (editável à mão); senão é gerado automaticamente lendo o repositório (alvos do próprio produto, jornadas sem login, proibições e linha `ESPERA:`) e gravado nesse arquivo local. Os arquivos antigos de `.git/revisor/qa/roteiro.md` e `.git/revisor/qa/armadilhas.md` são migrados na primeira leitura. Para sobrescrever, edite o arquivo local ou commite `.revisor/qa.md` (que tem prioridade); o conteúdo gerado nunca é executado como shell (o `LOCAL_SUBIR` de um roteiro gerado só roda se a linha aparece literalmente num arquivo versionado do commit, fora de `.revisor/`; para aceitar outra, apague o cabeçalho de gerado do `.revisor/qa/roteiro.md`). Se o repositório não tem produto usável de fora (biblioteca, script, CLI sem servidor), a geração responde `SEM_ALVO:` e o QA sai PULADO, com marcador local de 30 dias (enquanto vivo, nem dispara; `git revisor status` mostra `qa: sem alvo`).
+
+A pasta `.revisor/qa/` guarda, na árvore de trabalho (nunca é adicionada ao índice nem commitada): `roteiro.md` (roteiro gerado ou escrito à mão), `armadilhas.md` (falsos positivos aprendidos) e `comportamentos.md` (bugs que escaparam, ver `qa escapou`). Relatórios, `baixa.md`, `sem-alvo` e marcadores continuam em `.git/revisor/qa/`.
+
+Quando o roteiro traz o bloco `LOCAL_*`, o QA sobe uma instância local do próprio commit (exportado com `git archive` para uma cópia temporária, nunca um worktree) e a mantém viva durante o QA e o verificador:
+
+```
+LOCAL_SUBIR: <linha de shell que sobe o produto>
+LOCAL_URL: http://localhost:<porta>
+LOCAL_PRONTO: <URL local que responde quando pronto>   (opcional; padrão LOCAL_URL)
+LOCAL_CONTA: <arquivo do repositório e campo da conta de teste>   (opcional)
+LOCAL_BLOQUEAR: <regex de caminho proibido além de pagamento>     (opcional)
+```
+
+O host precisa ser `localhost`, `127.0.0.1` ou `[::1]`; caso contrário o bloco é ignorado. A instância segura o lock global de checks (uma por máquina, espera `REVISOR_QA_LOCAL_LOCK`), grava a saída em `.git/revisor/qa/local-<sha7>.log` (teto de 5 MB) e é encerrada por inteiro (SIGTERM, depois SIGKILL) ao fim do `cmd_qa`, inclusive em erro ou timeout. Pronta, o relatório registra `LOCAL: <url> (pronta em <n> s)` e o QA e o verificador recebem a URL, a conta de teste e `LOCAL_FONTE` (caminho da cópia do commit, onde está o arquivo citado em `LOCAL_CONTA`); sem prontidão, o QA segue com a parte pública e o relatório registra `LOCAL: indisponível (<motivo>)`.
+
+Guarda de pagamento: o QA e o verificador nunca recebem a porta da aplicação. Recebem a de uma guarda do revisor (só em 127.0.0.1), que repassa tudo e recusa com 403 qualquer método que não seja GET/HEAD/OPTIONS cujo caminho fale de pagamento (`pagar`, `pagamento`, `pay`, `checkout`, `pix`, `boleto`, `cobran`, `charge`, `purchase`, `billing`, `stripe`, `cartão`, `card`) ou case `LOCAL_BLOQUEAR`. No roteiro passado ao agente, a origem real é trocada pela da guarda. Cada tentativa barrada vira `VIOLAÇÃO: ...` no relatório, com log e notificação, e o QA deve confessar o que fez de proibido numa linha `AVISO:`, que também vai ao relatório. O veredito não muda. Limites: um agente que leia a porta real no código-fonte ainda consegue chegar à aplicação; pagamento feito por GET passa; destino https não é repassado. Fora da instância local (alvos públicos), a proibição continua só no prompt.
+
+A correção automática do QA é ligada por padrão: um achado ALTA/MEDIA confirmado aciona a correção, que precisa trazer um teste automatizado que reproduza o defeito, e o novo push passa por revisão e novo QA (até `REVISOR_QA_RODADAS`). Só `git config revisor.qaCorrigir false` desliga.
+
+Para registrar um bug que escapou para o cliente (o QA seguinte tenta reproduzi-lo):
+
+```bash
+git revisor qa escapou "botão de salvar some no celular"
+```
+
+O texto é acrescentado a `.revisor/qa/comportamentos.md` com a data e o caminho é impresso; texto vazio sai com código 2.
 
 Para desligar:
 
@@ -169,12 +196,12 @@ git config revisor.qa false
 
 A espera pelo remoto conter o commit vale sempre (teto `REVISOR_QA_ESPERA`). Sem `revisor.qaPronto`, depois dela aplica-se o restante da linha `ESPERA: <segundos>` do roteiro, contada do início da execução; com `qaPronto`, espera-se também a prontidão (e o `ESPERA:` não conta).
 
-Opcional: `.revisor/qa-armadilhas.md` versionado lista falsos positivos conhecidos; o QA aprende outros sozinho em `.git/revisor/qa/armadilhas.md`.
+Opcional: `.revisor/qa-armadilhas.md` versionado lista falsos positivos conhecidos; o QA aprende outros sozinho em `.revisor/qa/armadilhas.md`.
 
 | Variável | Padrão | Efeito |
 | --- | --- | --- |
-| `REVISOR_CMD_QA` | `codex-ask --mode qa` | Agente que usa o produto como cliente. |
-| `REVISOR_CMD_QA2` | `claude-ask --mode qa` | Agente reserva quando o principal está sem cota (saída 75). |
+| `REVISOR_CMD_QA` | `claude-ask --mode qa --model haiku` | Agente que usa o produto como cliente (escolhido por medição com bugs plantados em 28/11: haiku 5/5, sonnet 4/5, codex 1/5). |
+| `REVISOR_CMD_QA2` | `codex-ask --mode qa` | Agente reserva (outra família) quando o principal está sem cota ou sem veredito. |
 | `REVISOR_CMD_QA_VERIFICAR` | `claude-ask --mode qa` | Verificador independente das provas. |
 | `REVISOR_CMD_QA_ROTEIRO` | `codex-ask --mode plan` | Gerador do roteiro quando não há versionado nem local. |
 | `REVISOR_CMD_QA_ROTEIRO2` | `claude-ask --mode plan` | Reserva do gerador quando o principal está sem cota (saída 75). |
@@ -182,11 +209,13 @@ Opcional: `.revisor/qa-armadilhas.md` versionado lista falsos positivos conhecid
 | `REVISOR_QA_ESPERA` | `1200` | Teto em segundos da espera (`ESPERA:` do roteiro ou remoto + `revisor.qaPronto`). |
 | `REVISOR_QA_INTERVALO` | `20` | Intervalo em segundos entre sondagens da espera. |
 | `REVISOR_QA_RODADAS` | `2` | Limite de rodadas de correção automática por cadeia. |
+| `REVISOR_QA_LOCAL_TIMEOUT` | `900` | Teto em segundos da prontidão da instância local (`LOCAL_*`). |
+| `REVISOR_QA_LOCAL_LOCK` | `1800` | Espera pelo lock global de checks antes de desistir da instância local. |
 | `REVISOR_QA` | — | Com `0`, desliga o QA (ligado por padrão). |
 
-Limites conhecidos: uma execução por repositório (push novo encerra a anterior de outro sha); `revisor.qaPronto` (linha de shell rodada em `sh -c` com `REVISOR_QA_SHA`, exit 0 libera) segura o QA até o ambiente ficar pronto; sem correção automática por padrão — `git config revisor.qaCorrigir true` liga (a correção passa por revisão e novo QA, até o limite de rodadas); só achado BAIXA confirmado vai para `.git/revisor/qa/baixa.md`, sem notificar.
+Limites conhecidos: uma execução por repositório (push novo encerra a anterior de outro sha); `revisor.qaPronto` (linha de shell rodada em `sh -c` com `REVISOR_QA_SHA`, exit 0 libera) segura o QA até o ambiente ficar pronto; a correção automática é ligada por padrão (`git config revisor.qaCorrigir false` desliga; a correção passa por revisão e novo QA, até o limite de rodadas); só achado BAIXA confirmado vai para `.git/revisor/qa/baixa.md`, sem notificar.
 
-As proibições do QA (pagamento, senha ou dado pessoal fora de host local, CAPTCHA, site de terceiros) valem por prompt e por rodar em diretório vazio, não por bloqueio de rede. Fluxo logado ainda não recebe credencial de teste. A correção automática (`revisor.qaCorrigir`) tem só teste unitário, sem prova ao vivo.
+As proibições do QA (pagamento, senha ou dado pessoal fora de host local, CAPTCHA, site de terceiros) valem por prompt e por rodar em diretório vazio, não por bloqueio de rede. A conta de teste só pode vir de seed/fixture/exemplo do próprio repositório, e a instância local é o único lugar onde o QA pode criar conta, entrar e enviar formulários; ela não herda variáveis do ambiente com cara de segredo (TOKEN, SECRET, SENHA, PASSW, API_KEY, CREDENTIAL, PRIVATE, COOKIE, `*_KEY`). A correção automática foi provada ao vivo num repositório de teste em 28/11/2026. Na rodada 0 o QA confirmou 7 achados. O worker corrigiu com teste, a revisão aprovou e o push saiu sozinho. A revalidação achou 2 novos e a rodada 1 corrigiu esses também. Na rodada 2 o limite (`REVISOR_QA_RODADAS`, padrão 2) parou a correção e só notificou.
 
 
 ## Limitações e uso responsável

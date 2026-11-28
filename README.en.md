@@ -153,9 +153,35 @@ git config revisor.autopush true
 
 ## Client QA
 
-After an approved push, the reviewer can run a QA that uses the product as a client (headless browser, API, forced errors). It reads the `Aceite:` criteria from the commits and returns findings with proof; an independent verifier re-runs the proofs and only confirmed findings count. It never blocks the push and is on by default.
+After an approved push, the reviewer can run a QA that uses the product as a client (headless browser, API, forced errors). It reads the `Aceite:` criteria from the commits and returns findings with proof; an independent verifier re-runs the proofs and only what is confirmed counts. It never blocks the push and is on by default.
 
-The QA script comes, in this order: versioned `.revisor/qa.md` in the commit; otherwise the local `.git/revisor/qa/roteiro.md`; otherwise it is generated automatically by reading the repository (own-product targets, login-free journeys, prohibitions, and an `ESPERA:` line) and saved to that local file. To override, edit the local file or commit `.revisor/qa.md` (which takes priority); generated content is never executed as shell. If the repository has no externally usable product (library, script, CLI without a server), generation answers `SEM_ALVO:` and QA reports PULADO, with a local 30-day marker (while live, nothing is even dispatched; `git revisor status` shows `qa: sem alvo`).
+The QA script comes, in this order: `.revisor/qa.md` versioned in the commit; otherwise the local `.revisor/qa/roteiro.md` (editable by hand); otherwise it is generated automatically by reading the repository (own-product targets, login-free journeys, prohibitions, and an `ESPERA:` line) and saved to that local file. The old `.git/revisor/qa/roteiro.md` and `.git/revisor/qa/armadilhas.md` files are migrated on first read. To override, edit the local file or commit `.revisor/qa.md` (which takes priority); generated content is never executed as shell (the `LOCAL_SUBIR` of a generated script only runs if the line appears literally in a versioned file of the commit, outside `.revisor/`; to accept another one, delete the generated header from `.revisor/qa/roteiro.md`). If the repository has no externally usable product (library, script, CLI without a server), generation answers `SEM_ALVO:` and QA exits PULADO, with a local 30-day marker (while live, it is not even dispatched; `git revisor status` shows `qa: sem alvo`).
+
+The `.revisor/qa/` folder holds, in the working tree (never added to the index nor committed): `roteiro.md` (script generated or written by hand), `armadilhas.md` (learned false positives), and `comportamentos.md` (bugs that escaped, see `qa escapou`). Reports, `baixa.md`, `sem-alvo`, and markers remain in `.git/revisor/qa/`.
+
+When the script brings the `LOCAL_*` block, the QA starts a local instance of the commit itself (exported with `git archive` to a temporary copy, never a worktree) and keeps it alive during the QA and the verifier:
+
+```
+LOCAL_SUBIR: <shell line that starts the product>
+LOCAL_URL: http://localhost:<port>
+LOCAL_PRONTO: <local URL that responds when ready>   (optional; default LOCAL_URL)
+LOCAL_CONTA: <repository file and test account field>   (optional)
+LOCAL_BLOQUEAR: <regex of a forbidden path besides payment> (optional)
+```
+
+The host must be `localhost`, `127.0.0.1`, or `[::1]`; otherwise the block is ignored. The instance holds the global check lock (one per machine, waits `REVISOR_QA_LOCAL_LOCK`), writes the output to `.git/revisor/qa/local-<sha7>.log` (5 MB cap), and is fully terminated (SIGTERM, then SIGKILL) at the end of `cmd_qa`, including on error or timeout. Once ready, the report records `LOCAL: <url> (pronta em <n> s)` and the QA and the verifier receive the URL, the test account, and `LOCAL_FONTE` (path of the commit copy, where the file cited in `LOCAL_CONTA` lives); without readiness, the QA proceeds with the public part and the report records `LOCAL: indisponível (<motivo>)`.
+
+Payment guard: the QA and the verifier never receive the application's port. They get the port of a revisor guard (127.0.0.1 only) that forwards everything and answers 403 to any method other than GET/HEAD/OPTIONS whose path is about payment (`pagar`, `pagamento`, `pay`, `checkout`, `pix`, `boleto`, `cobran`, `charge`, `purchase`, `billing`, `stripe`, `cartão`, `card`) or matches `LOCAL_BLOQUEAR`. In the roteiro handed to the agent, the real origin is replaced by the guard's. Each blocked attempt becomes `VIOLAÇÃO: ...` in the report, with a log line and a notification, and the QA must confess anything forbidden it did on an `AVISO:` line, which also goes into the report. The verdict does not change. Limits: an agent that reads the real port from the source code can still reach the application; payment done via GET passes; an https target is not forwarded. Outside the local instance (public targets), the prohibition is still prompt-only.
+
+Automatic QA fixing is on by default: a confirmed ALTA/MEDIA finding triggers the fix, which must bring an automated test that reproduces the defect, and the new push goes through review and a new QA (up to `REVISOR_QA_RODADAS`). Only `git config revisor.qaCorrigir false` turns it off.
+
+To record a bug that escaped to the client (the next QA tries to reproduce it):
+
+```bash
+git revisor qa escapou "save button disappears on mobile"
+```
+
+The text is appended to `.revisor/qa/comportamentos.md` with the date and the path is printed; empty text exits with code 2.
 
 To turn it off:
 
@@ -167,24 +193,26 @@ git config revisor.qa false
 
 Waiting for the remote to contain the commit always applies (`REVISOR_QA_ESPERA` ceiling). Without `revisor.qaPronto`, the remainder of the script's `ESPERA: <seconds>` line then applies, counted from the start of the run; with `qaPronto`, readiness is also awaited (and `ESPERA:` does not count).
 
-Optional: a versioned `.revisor/qa-armadilhas.md` lists known false positives; the QA learns more on its own in `.git/revisor/qa/armadilhas.md`.
+Optional: a versioned `.revisor/qa-armadilhas.md` lists known false positives; the QA learns others on its own in `.revisor/qa/armadilhas.md`.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `REVISOR_CMD_QA` | `codex-ask --mode qa` | Agent that uses the product as a client. |
-| `REVISOR_CMD_QA2` | `claude-ask --mode qa` | Fallback agent when the main one is out of quota (exit 75). |
+| `REVISOR_CMD_QA` | `claude-ask --mode qa --model haiku` | Agent that uses the product as a client (chosen by measurement with planted bugs on 11/28: haiku 5/5, sonnet 4/5, codex 1/5). |
+| `REVISOR_CMD_QA2` | `codex-ask --mode qa` | Fallback agent (another family) when the main one is out of quota or has no verdict. |
 | `REVISOR_CMD_QA_VERIFICAR` | `claude-ask --mode qa` | Independent verifier of the proofs. |
-| `REVISOR_CMD_QA_ROTEIRO` | `codex-ask --mode plan` | Script generator when neither versioned nor local script exists. |
+| `REVISOR_CMD_QA_ROTEIRO` | `codex-ask --mode plan` | Generator of the script when there is neither versioned nor local one. |
 | `REVISOR_CMD_QA_ROTEIRO2` | `claude-ask --mode plan` | Generator fallback when the main one is out of quota (exit 75). |
 | `REVISOR_QA_TIMEOUT` | `1500` | Timeout in seconds for each QA call. |
 | `REVISOR_QA_ESPERA` | `1200` | Ceiling in seconds for the wait (script `ESPERA:` or remote + `revisor.qaPronto`). |
 | `REVISOR_QA_INTERVALO` | `20` | Interval in seconds between wait polls. |
 | `REVISOR_QA_RODADAS` | `2` | Limit of automatic fix rounds per chain. |
+| `REVISOR_QA_LOCAL_TIMEOUT` | `900` | Ceiling in seconds for the readiness of the local instance (`LOCAL_*`). |
+| `REVISOR_QA_LOCAL_LOCK` | `1800` | Wait for the global check lock before giving up on the local instance. |
 | `REVISOR_QA` | — | With `0`, turns QA off (on by default). |
 
-Known limits: one run per repository (a new push ends the previous one for another sha); `revisor.qaPronto` (a shell line run via `sh -c` with `REVISOR_QA_SHA`, exit 0 releases) holds QA until the environment is ready; no automatic fix by default — `git config revisor.qaCorrigir true` enables it (the fix goes through review and a new QA, up to the round limit); only confirmed BAIXA findings go to `.git/revisor/qa/baixa.md`, without notifying.
+Known limits: one run per repository (a new push ends the previous one for another sha); `revisor.qaPronto` (a shell line run via `sh -c` with `REVISOR_QA_SHA`, exit 0 releases) holds QA until the environment is ready; automatic fixing is on by default (`git config revisor.qaCorrigir false` turns it off; the fix goes through review and a new QA, up to the round limit); only confirmed BAIXA findings go to `.git/revisor/qa/baixa.md`, without notifying.
 
-The QA prohibitions (payments, passwords or personal data outside a local host, CAPTCHA, third-party sites) are enforced by the prompt and by running in an empty directory, not by a network block. Logged-in flows do not receive a test credential yet. Auto-fix (`revisor.qaCorrigir`) is unit-tested only, with no live proof.
+The QA prohibitions (payment, password or personal data outside a local host, CAPTCHA, third-party sites) are enforced by prompt and by running in an empty directory, not by a network block. The test account may only come from the repository's own seed/fixture/example, and the local instance is the only place where the QA may create an account, log in, and submit forms; it does not inherit secret-looking environment variables (TOKEN, SECRET, SENHA, PASSW, API_KEY, CREDENTIAL, PRIVATE, COOKIE, `*_KEY`). Automatic fixing was proven live on a test repository on 2026-11-28. In round 0 the QA confirmed 7 findings. The worker fixed them with a test, the review approved, and the push went out on its own. The revalidation found 2 new ones, and round 1 fixed those as well. In round 2 the limit (`REVISOR_QA_RODADAS`, default 2) stopped the fixing and only notified.
 
 
 ## Limitations and responsible use

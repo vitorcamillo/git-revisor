@@ -57,6 +57,9 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     _git(caminho, "config", "user.email", "teste@exemplo.invalid")
     _git(caminho, "config", "user.name", "Teste")
     _git(caminho, "config", "revisor.enabled", "false")
+    # testes legados assumem correção automática desligada; o padrão
+    # (ligado) é coberto em tests/test_git_revisor_qa_completo.py
+    _git(caminho, "config", "revisor.qaCorrigir", "false")
     monkeypatch.chdir(caminho)
     return caminho
 
@@ -78,6 +81,12 @@ def _stub(caminho: Path, corpo: str) -> str:
 def reserva_falso(monkeypatch: pytest.MonkeyPatch) -> None:
     """Agente reserva nunca é o real nos testes (falha por padrão)."""
     monkeypatch.setenv("REVISOR_CMD_QA2", "false")
+
+
+@pytest.fixture(autouse=True)
+def limpa_rodada(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Não deixa `REVISOR_QA_RODADA` vazar entre testes."""
+    monkeypatch.delenv("REVISOR_QA_RODADA", raising=False)
 
 
 @pytest.fixture()
@@ -250,7 +259,7 @@ def test_nao_confirmado_vai_para_armadilhas(
     relatorio = (_base_dir() / "qa" / f"{sha}.md").read_text(
         encoding="utf-8")
     assert "QA: APROVADO" in relatorio
-    armadilhas = (_base_dir() / "qa" / "armadilhas.md").read_text(
+    armadilhas = (repo / ".revisor" / "qa" / "armadilhas.md").read_text(
         encoding="utf-8")
     assert "falso alarme" in armadilhas
 
@@ -418,10 +427,10 @@ def test_status_mostra_qa_por_padrao(
 
 # --------------------------------- critério 11 (correção automática opt-in)
 
-def test_sem_opcao_nao_corrige(
+def test_config_false_nao_corrige(
         repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         sem_espera: None) -> None:
-    """Sem `revisor.qaCorrigir`, REPROVADO só relata (HEAD não anda)."""
+    """Com `revisor.qaCorrigir false`, REPROVADO só relata (HEAD não anda)."""
     sha = _liga_qa(repo)
     _cenarios_confirmados(tmp_path, monkeypatch)
     antes = _git(repo, "rev-parse", "HEAD").stdout.strip()
@@ -770,7 +779,7 @@ def test_geracao_gravada_com_cabecalho_e_reusada(
                'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n')
     monkeypatch.setenv("REVISOR_CMD_QA", qa)
     assert mod.cmd_qa(sha) == 0
-    gravado = (mod.base_dir() / "qa" / "roteiro.md").read_text(
+    gravado = mod.caminho_roteiro_qa_local().read_text(
         encoding="utf-8")
     assert "gerado automaticamente" in gravado
     assert ".revisor/qa.md" in gravado
@@ -804,7 +813,7 @@ def test_roteiro_invalido_indisponivel_sem_gravar(
         encoding="utf-8")
     assert "QA: INDISPONIVEL" in relatorio
     assert not marcador.exists()
-    assert not (mod.base_dir() / "qa" / "roteiro.md").exists()
+    assert not mod.caminho_roteiro_qa_local().exists()
     assert not (mod.base_dir() / "qa" / "sem-alvo").exists()
 
 
@@ -824,7 +833,7 @@ def test_gerador_ausente_indisponivel_sem_gravar(
         encoding="utf-8")
     assert "QA: INDISPONIVEL" in relatorio
     assert not marcador.exists()
-    assert not (mod.base_dir() / "qa" / "roteiro.md").exists()
+    assert not mod.caminho_roteiro_qa_local().exists()
 
 
 def test_roteiro_gerado_nao_executa_shell(
@@ -920,7 +929,7 @@ def test_geracao_reserva_no_exit_75(
         encoding="utf-8")
     assert "QA: APROVADO" in relatorio
     assert "http://localhost:3000/" in (
-        mod.base_dir() / "qa" / "roteiro.md").read_text(encoding="utf-8")
+        mod.caminho_roteiro_qa_local()).read_text(encoding="utf-8")
 
 
 # ------------------------------------------------- critério 5 (sem alvo)
