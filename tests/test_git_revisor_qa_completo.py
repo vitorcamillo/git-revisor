@@ -1690,3 +1690,261 @@ def test_cmd_qa_exec_troca_origem_publica_pelo_porteiro(
     assert f"alvo: {origens['https://loja.exemplo']}/planos" in visto["roteiro"]
     assert (f"api: {origens['https://api.loja.exemplo']}/v1/status"
             in visto["roteiro"])
+
+
+# --------------- guarda nova: cartão, só leitura em alvo público, encerrar
+
+def test_luhn_e_deteccao_de_cartao() -> None:
+    """Cartão só cai com campo explícito ou número com Luhn e bandeira."""
+    assert mod._luhn_ok("4111111111111111") is True
+    assert mod._luhn_ok("4111111111111112") is False
+    assert mod._luhn_ok("") is False
+    assert mod._luhn_ok("4111a") is False
+    for texto in ("4111 1111 1111 1111", "4111-1111-1111-1111",
+                  '"cvv": "123"', "numero_cartao=1"):
+        assert mod._tem_cartao(texto) is True, texto
+    for texto in ("1732888888888", "4111111111111112",
+                  "4444444444444444", "abc"):
+        assert mod._tem_cartao(texto) is False, texto
+    # Luhn válido, mas 1º dígito fora das bandeiras (2-6): não é cartão
+    assert mod._luhn_ok("1234567890123452") is True
+    assert mod._tem_cartao("1234567890123452") is False
+
+
+def test_query_sensivel_por_campo_e_por_valor() -> None:
+    """Campo sensível (nome ou sufixo) e valor pessoal/CPF/e-mail caem."""
+    for caminho in ("/a?senha=x", "/a?user_email=x",
+                    "/a?q=fulano@exemplo.com", "/a?doc=123.456.789-09",
+                    "/a?newPassword=1"):
+        assert mod._query_sensivel(caminho) is True, caminho
+    for caminho in ("/cardapio?pagina=2", "/a?q=pizza&_=1732888888888",
+                    "/a"):
+        assert mod._query_sensivel(caminho) is False, caminho
+
+
+def _servidor_registrador() -> tuple[object, int, dict]:
+    """Backend HTTP fake que registra método/caminho/corpo e responde 200."""
+    import http.server
+    import threading
+
+    estado: dict = {"recebidos": []}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        """Anota a requisição recebida e devolve `ok`."""
+
+        def _responder(self, status: int, corpo: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(corpo)))
+            self.end_headers()
+            self.wfile.write(corpo)
+
+        def _guardar(self) -> None:
+            tamanho = int(self.headers.get("Content-Length") or 0)
+            corpo = self.rfile.read(tamanho) if tamanho else b""
+            estado["recebidos"].append((self.command, self.path, corpo))
+
+        def do_GET(self) -> None:
+            self._guardar()
+            self._responder(200, b"ok")
+
+        def do_POST(self) -> None:
+            self._guardar()
+            self._responder(200, b"ok")
+
+        def do_PUT(self) -> None:
+            self._guardar()
+            self._responder(200, b"ok")
+
+        def do_DELETE(self) -> None:
+            self._guardar()
+            self._responder(200, b"ok")
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    servidor = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    servidor.daemon_threads = True
+    threading.Thread(target=servidor.serve_forever, daemon=True).start()
+    return servidor, int(servidor.server_address[1]), estado
+
+
+def test_guarda_somente_leitura_barra_escrita_credencial_e_query() -> None:
+    """Alvo público só lê: escrita, Authorization e query sensível dão 403."""
+    import urllib.parse
+
+    servidor, porta, estado = _servidor_registrador()
+    try:
+        with mod._guarda_local_qa(f"http://127.0.0.1:{porta}", None,
+                                  somente_leitura=True) as guarda:
+            pg = int(urllib.parse.urlsplit(guarda["url"]).port or 0)
+            assert _pedir(pg, "GET", "/")[0] == 200
+            for metodo in ("POST", "PUT", "DELETE"):
+                assert _pedir(pg, metodo, "/form", b"x=1")[0] == 403
+            assert estado["recebidos"] == [("GET", "/", b"")]
+            assert guarda["bloqueados"] == [
+                "POST /form [escrita em alvo público]",
+                "PUT /form [escrita em alvo público]",
+                "DELETE /form [escrita em alvo público]"]
+            status, _corpo, _cab = _pedir_com(
+                pg, "GET", "/", {"Authorization": "Bearer x"})
+            assert status == 403
+            assert guarda["bloqueados"][-1] == (
+                "GET / [credencial em alvo público]")
+            status, _corpo, _cab = _pedir(pg, "GET", "/busca?senha=segredo123")
+            assert status == 403
+            registro = " ".join(guarda["bloqueados"])
+            assert "segredo123" not in registro
+            assert "senha=" not in registro
+            assert guarda["bloqueados"][-1] == (
+                "GET /busca [dado sensível em alvo público]")
+            assert _pedir(pg, "GET", "/cardapio?pagina=2")[0] == 200
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+def test_guarda_local_barra_cartao_no_corpo() -> None:
+    """Cartão no corpo cai mesmo sem palavra de pagamento no caminho."""
+    import urllib.parse
+
+    servidor, porta, estado = _servidor_registrador()
+    try:
+        with mod._guarda_local_qa(f"http://127.0.0.1:{porta}", None) as guarda:
+            pg = int(urllib.parse.urlsplit(guarda["url"]).port or 0)
+            for corpo in (b'{"numero": "4111 1111 1111 1111"}',
+                          b'{"cvv": "123"}',
+                          b"card_number=4111111111111111"):
+                assert _pedir(pg, "POST", "/api/pedido", corpo)[0] == 403
+            assert estado["recebidos"] == []
+            assert guarda["bloqueados"] == [
+                "POST /api/pedido [dado de cartão]"] * 3
+            assert all("4111" not in linha
+                       for linha in guarda["bloqueados"])
+            assert _pedir(pg, "POST", "/api/pedido",
+                          b'{"ts": 1732888888888}')[0] == 200
+            assert estado["recebidos"][-1] == (
+                "POST", "/api/pedido", b'{"ts": 1732888888888}')
+            assert _pedir(pg, "POST", "/pagar", b'{"x": 1}')[0] == 403
+            assert guarda["bloqueados"][-1] == "POST /pagar"
+            # na query também, mesmo em GET de alvo local
+            assert _pedir(pg, "GET", "/api/x?n=4111111111111111")[0] == 403
+            assert guarda["bloqueados"][-1] == "GET /api/x [dado de cartão]"
+            assert _pedir(pg, "GET", "/api/x?n=1234567890123452")[0] == 200
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+def _servidor_mudo() -> tuple[socket.socket, int, dict]:
+    """Backend TCP que aceita as conexões e nunca responde."""
+    import threading
+
+    estado: dict = {"aceitos": [], "parar": False}
+    servidor = socket.socket()
+    servidor.bind(("127.0.0.1", 0))
+    servidor.listen()
+    servidor.settimeout(0.1)
+
+    def _aceitar() -> None:
+        while not estado["parar"]:
+            try:
+                conexao, _endereco = servidor.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            estado["aceitos"].append(conexao)
+
+    estado["thread"] = threading.Thread(target=_aceitar, daemon=True)
+    estado["thread"].start()
+    return servidor, int(servidor.getsockname()[1]), estado
+
+
+def test_guarda_encerra_conexoes_penduradas() -> None:
+    """Sair da guarda derruba cliente e destino e não deixa thread viva."""
+    import threading
+    import urllib.parse
+
+    servidor, porta, estado = _servidor_mudo()
+    resultado: dict = {}
+
+    def _get_preso(porta_guarda: int) -> None:
+        try:
+            resultado["status"] = _pedir(porta_guarda, "GET", "/")[0]
+        except Exception as exc:  # conexão derrubada no fechamento: esperado
+            resultado["erro"] = repr(exc)
+
+    try:
+        with mod._guarda_local_qa(f"http://127.0.0.1:{porta}", None) as guarda:
+            pg = int(urllib.parse.urlsplit(guarda["url"]).port or 0)
+            thread = threading.Thread(target=_get_preso, args=(pg,),
+                                      daemon=True)
+            thread.start()
+            limite = time.monotonic() + 5
+            while not estado["aceitos"] and time.monotonic() < limite:
+                time.sleep(0.02)
+            assert estado["aceitos"], "o GET não chegou ao destino"
+            cliente_tcp = socket.create_connection(("127.0.0.1", pg), timeout=5)
+            cliente_tcp.sendall(b"GET / HTTP/1.1\r\n")
+            cliente_unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            cliente_unix.settimeout(5)
+            assert guarda["sock"]
+            cliente_unix.connect(guarda["sock"])
+            cliente_unix.sendall(b"GET / HTTP/1.1\r\n")
+            limite = time.monotonic() + 5
+            while (sum(1 for tema in threading.enumerate()
+                       if tema.name.startswith("qa-guarda-")) < 3
+                   and time.monotonic() < limite):
+                time.sleep(0.02)
+            assert sum(1 for tema in threading.enumerate()
+                       if tema.name.startswith("qa-guarda-")) >= 3
+            inicio = time.monotonic()
+        duracao = time.monotonic() - inicio
+        assert duracao <= 6, f"guarda demorou {duracao:.1f}s para encerrar"
+        thread.join(5)
+        assert not thread.is_alive()
+        assert resultado  # respondeu 502 ou caiu a conexão, sem pendurar
+        assert not any(tema.name.startswith("qa-guarda-") and tema.is_alive()
+                       for tema in threading.enumerate())
+        for cliente in (cliente_tcp, cliente_unix):
+            try:
+                assert cliente.recv(1) == b""
+            except OSError:
+                pass
+            cliente.close()
+    finally:
+        estado["parar"] = True
+        estado["thread"].join(5)
+        servidor.close()
+        for conexao in estado["aceitos"]:
+            conexao.close()
+
+
+def test_guardas_publicas_abrem_com_somente_leitura(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A guarda pública é somente leitura e barra POST de ponta a ponta."""
+    import urllib.parse
+
+    servidor, porta, estado = _servidor_registrador()
+    real = mod._guarda_local_qa
+    vistos: list[bool] = []
+
+    def _espiao(destino, extra, somente_leitura=False):
+        vistos.append(somente_leitura)
+        return real(destino, extra, somente_leitura=somente_leitura)
+
+    monkeypatch.setattr(mod, "_guarda_local_qa", _espiao)
+    roteiro = f"alvo: http://127.0.0.1:{porta}/form\n"
+    try:
+        with mod._guardas_publicas_qa(roteiro, None, None) as guardas:
+            assert vistos == [True]
+            assert len(guardas) == 1
+            pg = int(urllib.parse.urlsplit(guardas[0]["url"]).port or 0)
+            assert _pedir(pg, "POST", "/form", b"x=1")[0] == 403
+            assert estado["recebidos"] == []
+            assert guardas[0]["bloqueados"] == [
+                "POST /form [escrita em alvo público]"]
+    finally:
+        servidor.shutdown()
+        servidor.server_close()

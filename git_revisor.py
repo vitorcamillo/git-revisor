@@ -121,6 +121,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -6587,6 +6588,112 @@ QA_PAGAMENTO_ACAO_RE = re.compile(
     r"gerar|criar|confirm|finaliz|captur|execut|process|conclu|complet|"
     r"autoriz|aprov|efetu|submit|create|capture|execute|authori[sz]|"
     r"approve|place", re.IGNORECASE)
+# dado de cartão: 13-19 dígitos (espaço/hífen entre eles), 1º dígito 2-6 e
+# Luhn válido
+QA_CARTAO_NUM_RE = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?!\d)")
+QA_CARTAO_CAMPO_RE = re.compile(
+    r"(?:cvv|cvc|card_?number|numero_?(?:do_)?cart(?:ao|ão)|security_?code)"
+    r"[\"']?\s*[:=]",
+    re.IGNORECASE)
+# nome de campo da query que é dado sensível (comparação sem
+# não-alfanuméricos, minúsculo)
+QA_SENSIVEL_CAMPOS = frozenset({
+    "senha", "password", "passwd", "pass", "pwd", "token", "secret", "apikey",
+    "cpf", "cnpj", "rg", "cartao", "card", "cardnumber", "cvv", "cvc",
+    "email", "telefone", "celular", "phone", "tel"})
+QA_SENSIVEL_SUFIXOS = ("senha", "password", "passwd", "token", "secret",
+                       "apikey", "cpf", "cnpj", "email", "telefone", "celular",
+                       "phone", "cardnumber", "cvv", "cvc")
+QA_SENSIVEL_VALOR_RE = re.compile(
+    r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|(?<!\d)\d{3}\.\d{3}\.\d{3}-\d{2}(?!\d)")
+# tempo para abrir conexão com o destino e prazo de encerramento das threads
+QA_GUARDA_CONECTA_S = 10
+QA_GUARDA_ENCERRA_S = 12
+
+
+def _luhn_ok(digitos: str) -> bool:
+    """Dígito verificador de Luhn: False se vazio ou com não-dígito."""
+    if not digitos or not digitos.isdigit():
+        return False
+    soma = 0
+    for indice, caractere in enumerate(reversed(digitos)):
+        valor = int(caractere)
+        if indice % 2 == 1:
+            valor *= 2
+            if valor > 9:
+                valor -= 9
+        soma += valor
+    return soma % 10 == 0
+
+
+def _tem_cartao(texto: str) -> bool:
+    """True se o texto traz campo de cartão ou número que passa em Luhn."""
+    texto = texto or ""
+    if QA_CARTAO_CAMPO_RE.search(texto):
+        return True
+    for achado in QA_CARTAO_NUM_RE.findall(texto):
+        digitos = re.sub(r"[ -]", "", achado)
+        if len(digitos) < 13 or len(digitos) > 19:
+            continue
+        if digitos[0] not in "23456":
+            continue
+        if len(set(digitos)) == 1:
+            continue
+        if _luhn_ok(digitos):
+            return True
+    return False
+
+
+def _query_sensivel(caminho: str) -> bool:
+    """True se a query tem campo ou valor sensível (senha, CPF, e-mail...)."""
+    for nome, valor in urllib.parse.parse_qsl(
+            urllib.parse.urlsplit(caminho or "").query,
+            keep_blank_values=True):
+        normalizado = re.sub(r"[^a-z0-9]", "", nome.lower())
+        if normalizado in QA_SENSIVEL_CAMPOS:
+            return True
+        if normalizado.endswith(QA_SENSIVEL_SUFIXOS):
+            return True
+        if QA_SENSIVEL_VALOR_RE.search(valor) or _tem_cartao(valor):
+            return True
+    return False
+
+
+def _guarda_motivo(metodo: str, caminho: str, cabecalhos,
+                   extra: re.Pattern | None,
+                   somente_leitura: bool) -> str | None:
+    """Motivo do bloqueio da guarda (None = repassa ao destino).
+
+    Ordem: pagamento; escrita em alvo público (fora de
+    `QA_METODOS_LEITURA`); `Authorization`/`Proxy-Authorization` em alvo
+    público; dado de cartão na query (qualquer alvo); query com campo ou
+    valor sensível (só alvo público).
+    """
+    if _guarda_bloqueia(metodo, caminho, extra):
+        return "pagamento"
+    if somente_leitura and (metodo or "").upper() not in QA_METODOS_LEITURA:
+        return "escrita em alvo público"
+    if somente_leitura:
+        for nome in (cabecalhos or {}).keys():
+            if (nome or "").lower() in ("authorization",
+                                        "proxy-authorization"):
+                return "credencial em alvo público"
+    try:
+        query = urllib.parse.unquote_plus(
+            urllib.parse.urlsplit(caminho or "").query)
+    except ValueError:
+        return "dado sensível em alvo público" if somente_leitura else None
+    if _tem_cartao(query):
+        return "dado de cartão"
+    if somente_leitura:
+        try:
+            if _query_sensivel(caminho):
+                return "dado sensível em alvo público"
+        except ValueError:
+            return "dado sensível em alvo público"
+    return None
+
+
 # teto do log da instância local (monkeypatchável nos testes)
 QA_LOCAL_LOG_MAX = 5 * 1024 * 1024
 # espera entre SIGTERM e SIGKILL no grupo da instância (monkeypatchável)
@@ -7055,7 +7162,10 @@ def _secao_publicas_qa(publicas: list[dict]) -> str:
         return ""
     return ("Alvos públicos via porteiro (cada endereço 127.0.0.1 abaixo é "
             "o produto PUBLICADO, não host local: senha, criar conta e "
-            "formulário com dados pessoais continuam proibidos neles):\n"
+            "formulário com dados pessoais continuam proibidos neles; o "
+            "porteiro só deixa ler (GET/HEAD/OPTIONS): envio de formulário, "
+            "login, Authorization e query com senha, token, CPF, e-mail ou "
+            "cartão recebem 403 e contam como violação):\n"
             + "\n".join(linhas))
 
 
@@ -7944,11 +8054,60 @@ def _reescrever_corpo(corpo: bytes, destino: str, porta_guarda: int) -> bytes:
     return texto.encode("utf-8", errors="surrogateescape")
 
 
-class _ServidorUnixQA(socketserver.ThreadingMixIn,
+class _ConexoesQA:
+    """Servidor da guarda que rastreia as conexões para derrubá-las ao fechar."""
+
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        self._qa_trava = threading.Lock()
+        self._qa_vivas: dict = {}
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        thread = threading.Thread(target=self._qa_atender,
+                                  args=(request, client_address),
+                                  name=f"qa-guarda-{client_address}",
+                                  daemon=True)
+        with self._qa_trava:
+            self._qa_vivas[request] = thread
+        thread.start()
+
+    def handle_error(self, request, client_address):
+        """Erro de conexão derrubada no encerramento não vira traceback."""
+
+    def _qa_atender(self, request, client_address):
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            with self._qa_trava:
+                self._qa_vivas.pop(request, None)
+
+    def encerrar_conexoes(self, prazo: float) -> int:
+        """Derruba as conexões abertas e espera as threads até `prazo`.
+
+        `prazo` é absoluto em `time.monotonic()`; devolve quantas threads
+        continuaram vivas depois da espera.
+        """
+        with self._qa_trava:
+            vivas = list(self._qa_vivas.items())
+        for request, _thread in vivas:
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for _request, thread in vivas:
+            thread.join(max(0.0, prazo - time.monotonic()))
+        return sum(1 for _request, thread in vivas if thread.is_alive())
+
+
+class _ServidorUnixQA(_ConexoesQA, socketserver.ThreadingMixIn,
                       socketserver.UnixStreamServer):
     """Servidor HTTP da guarda em socket Unix, com thread por conexão."""
 
-    daemon_threads = True
+
+class _ServidorTCPQA(_ConexoesQA, http.server.ThreadingHTTPServer):
+    """Servidor HTTP da guarda em porta TCP de 127.0.0.1."""
 
 
 def _sob_tmp(caminho: str) -> bool:
@@ -7975,20 +8134,26 @@ def _dir_rede_qa() -> str:
 
 @contextmanager
 def _guarda_local_qa(destino: str,
-                     extra: re.Pattern | None) -> Iterator[dict]:
-    """Sobe a guarda de pagamento à frente do alvo do QA.
+                     extra: re.Pattern | None,
+                     somente_leitura: bool = False) -> Iterator[dict]:
+    """Sobe a guarda à frente do alvo do QA.
 
     Escuta em 127.0.0.1:<porta aleatória> e num socket Unix, e repassa ao
-    destino tudo que não é ação de pagamento (GET/HEAD só caem quando o
-    caminho casa pagamento **e** verbo de ação). Ação bloqueada lê e
-    descarta o corpo, recebe 403 e entra em `bloqueados` como
-    `"METODO caminho"`. O repasse não segue redirect; fala HTTPS com
-    verificação para host público (contexto sem verificação para host
-    local) e reescreve `Location`, `Set-Cookie` (sem `Domain`) e a origem
-    absoluta no corpo texto/JSON/JS/XML. `Origin`/`Referer` da guarda
-    voltam à origem real e `Accept-Encoding` vira `identity`. Devolve
+    destino tudo que a guarda não barra. Com `somente_leitura` (alvo
+    público) só GET/HEAD/OPTIONS passam: escrita, `Authorization` e query
+    com campo ou valor sensível recebem 403. Em qualquer alvo, dado de
+    cartão na query ou no corpo recebe 403. Pagamento continua barrado
+    como antes (GET/HEAD só caem quando o caminho casa pagamento **e**
+    verbo de ação). O registro em `bloqueados` guarda o caminho sem a
+    query (exceto pagamento, que mantém `"METODO caminho"`). O repasse não
+    segue redirect; fala HTTPS com verificação para host público
+    (contexto sem verificação para host local) e reescreve `Location`,
+    `Set-Cookie` (sem `Domain`) e a origem absoluta no corpo
+    texto/JSON/JS/XML. `Origin`/`Referer` da guarda voltam à origem real e
+    `Accept-Encoding` vira `identity`. Devolve
     `{"url": "http://127.0.0.1:<porta>", "bloqueados": [...],
-    "sock": caminho | None}`; ao sair, desliga os dois servidores e
+    "sock": caminho | None}`; ao sair, derruba as conexões abertas
+    (cliente e destino), espera as threads, desliga os dois servidores e
     remove o socket e o diretório.
     """
     partes_destino = urllib.parse.urlsplit(destino)
@@ -8009,12 +8174,15 @@ def _guarda_local_qa(destino: str,
             contexto_tls.verify_mode = ssl.CERT_NONE
     bloqueados: list[str] = []
     trava_bloqueados = threading.Lock()
+    upstreams: set = set()
+    trava_upstreams = threading.Lock()
+    encerrando = threading.Event()
     prefixo_cookie = f"qa{os.urandom(8).hex()}_"
     porta_guarda = 0
     origem_guarda = ""
 
     class _Handler(http.server.BaseHTTPRequestHandler):
-        """Repassa ao destino ou bloqueia a ação de pagamento."""
+        """Repassa ao destino ou bloqueia o que a guarda proíbe."""
 
         protocol_version = "HTTP/1.1"
         timeout = QA_GUARDA_OCIOSO_S  # cliente parado não segura a thread
@@ -8068,25 +8236,50 @@ def _guarda_local_qa(destino: str,
                 except OSError:
                     pass
 
+        def _registrar(self, metodo: str, caminho: str, motivo: str) -> None:
+            """Registra o bloqueio sem gravar a query (dado sensível)."""
+            if motivo == "pagamento":
+                linha = f"{metodo} {caminho}"[:200]
+            else:
+                linha = (f"{metodo} {urllib.parse.urlsplit(caminho).path}"[:180]
+                         + f" [{motivo}]")
+            with trava_bloqueados:
+                if len(bloqueados) < 50:
+                    bloqueados.append(linha)
+
         def _proxy(self) -> None:
-            """Bloqueia pagamento ou repassa a requisição ao destino."""
+            """Bloqueia pela guarda ou repassa a requisição ao destino."""
             metodo, caminho = self.command, self.path
-            if _guarda_bloqueia(metodo, caminho, extra):
+            motivo = _guarda_motivo(metodo, caminho, self.headers, extra,
+                                    somente_leitura)
+            if motivo:
                 # registra antes de ler: corpo grande/inválido também é tentativa
-                with trava_bloqueados:
-                    if len(bloqueados) < 50:
-                        bloqueados.append(f"{metodo} {caminho}"[:200])
+                self._registrar(metodo, caminho, motivo)
                 # lê e descarta para o cliente não travar
                 if self._corpo_ou_erro() is None:
                     return
+                if motivo == "pagamento":
+                    corpo_erro = (b"bloqueado pelo git-revisor: pagamento "
+                                  b"\xc3\xa9 proibido ao QA")
+                else:
+                    corpo_erro = (f"bloqueado pelo git-revisor: {motivo} "
+                                  "é proibido ao QA").encode()
                 self._responder(
-                    403,
-                    b"bloqueado pelo git-revisor: pagamento \xc3\xa9 "
-                    b"proibido ao QA",
+                    403, corpo_erro,
                     [("Content-Type", "text/plain; charset=utf-8")])
                 return
             corpo = self._corpo_ou_erro()
             if corpo is None:
+                return
+            texto = corpo.decode("utf-8", "replace")
+            if (_tem_cartao(texto)
+                    or _tem_cartao(urllib.parse.unquote_plus(texto))):
+                self._registrar(metodo, caminho, "dado de cartão")
+                self._responder(
+                    403,
+                    ("bloqueado pelo git-revisor: dado de cartão é "
+                     "proibido ao QA").encode(),
+                    [("Content-Type", "text/plain; charset=utf-8")])
                 return
             cabecalhos: dict[str, str] = {}
             for nome, valor in self.headers.items():
@@ -8108,11 +8301,21 @@ def _guarda_local_qa(destino: str,
             try:
                 if esquema_destino == "https":
                     conexao = http.client.HTTPSConnection(
-                        host, porta, timeout=60, context=contexto_tls)
+                        host, porta, timeout=QA_GUARDA_CONECTA_S,
+                        context=contexto_tls)
                 else:
-                    conexao = http.client.HTTPConnection(host, porta,
-                                                         timeout=60)
+                    conexao = http.client.HTTPConnection(
+                        host, porta, timeout=QA_GUARDA_CONECTA_S)
+                with trava_upstreams:
+                    if encerrando.is_set():
+                        raise OSError("guarda encerrando")
+                    upstreams.add(conexao)
                 try:
+                    conexao.connect()
+                    if conexao.sock is not None:
+                        conexao.sock.settimeout(60)
+                    if encerrando.is_set():
+                        raise OSError("guarda encerrando")
                     conexao.request(metodo, caminho, body=corpo,
                                     headers=cabecalhos)
                     resposta = conexao.getresponse()
@@ -8120,6 +8323,8 @@ def _guarda_local_qa(destino: str,
                     dados = resposta.read(QA_GUARDA_RESP_MAX + 1)
                     recebidos = resposta.getheaders()
                 finally:
+                    with trava_upstreams:
+                        upstreams.discard(conexao)
                     conexao.close()
             except (OSError, http.client.HTTPException):
                 self._responder(
@@ -8171,8 +8376,7 @@ def _guarda_local_qa(destino: str,
             """Socket Unix não tem endereço IP do cliente."""
             return "unix"
 
-    servidor = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    servidor.daemon_threads = True
+    servidor = _ServidorTCPQA(("127.0.0.1", 0), _Handler)
     porta_guarda = int(servidor.server_address[1])
     origem_guarda = f"http://127.0.0.1:{porta_guarda}"
     thread = threading.Thread(target=servidor.serve_forever, daemon=True)
@@ -8206,10 +8410,27 @@ def _guarda_local_qa(destino: str,
         yield {"url": origem_guarda, "bloqueados": bloqueados,
                "sock": caminho_sock}
     finally:
+        encerrando.set()
+        for srv in (servidor, servidor_unix):
+            if srv is not None:
+                srv.shutdown()
+        with trava_upstreams:
+            abertas = list(upstreams)
+        for conexao in abertas:
+            sock_destino = getattr(conexao, "sock", None)
+            if sock_destino is not None:
+                try:
+                    sock_destino.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        prazo = time.monotonic() + QA_GUARDA_ENCERRA_S
+        presas = sum(srv.encerrar_conexoes(prazo)
+                     for srv in (servidor, servidor_unix) if srv is not None)
+        if presas:
+            log(f"qa: guarda encerrou com {presas} conexão(ões) presa(s)")
         for srv, thr in ((servidor, thread), (servidor_unix, thread_unix)):
             if srv is None:
                 continue
-            srv.shutdown()
             srv.server_close()
             if thr is not None:
                 thr.join(timeout=5)
@@ -8226,11 +8447,12 @@ def _guarda_local_qa(destino: str,
 def _guardas_publicas_qa(roteiro: str,
                          excluir: str | None,
                          extra: re.Pattern | None) -> Iterator[list[dict]]:
-    """Abre uma guarda de pagamento para cada origem pública do roteiro.
+    """Abre uma guarda somente leitura para cada origem pública do roteiro.
 
     Cada origem http(s) distinta, na ordem de aparição (máximo 5), ganha
-    uma guarda; a origem de `excluir` (a instância local, já protegida
-    pela guarda dela) é pulada. Origem inválida ou guarda que não abriu
+    uma guarda (só GET/HEAD/OPTIONS, sem credencial nem query sensível); a
+    origem de `excluir` (a instância local, já protegida pela guarda dela)
+    é pulada. Origem inválida ou guarda que não abriu
     (OSError) é só registrada no log e pulada. Devolve a lista de
     `{"origem": scheme://netloc como escrito, "url": guarda["url"],
     "sock": guarda["sock"], "bloqueados": guarda["bloqueados"]}`.
@@ -8267,7 +8489,7 @@ def _guardas_publicas_qa(roteiro: str,
         for escrita, normalizada in origens:
             try:
                 guarda = pilha.enter_context(
-                    _guarda_local_qa(normalizada, extra))
+                    _guarda_local_qa(normalizada, extra, somente_leitura=True))
             except OSError as exc:
                 log(f"qa: guarda para {escrita} não abriu: {exc}")
                 continue
@@ -8414,7 +8636,7 @@ def _qa_acrescentar_repo(nome: str, linha: str, topo: str) -> None:
 def _violacao_qa(local: dict | None,
                  interp: dict | None,
                  guardas: list[dict] | None = None) -> list[str]:
-    """Linhas de violação do QA: pagamentos bloqueados e avisos confessados.
+    """Linhas de violação do QA: ações bloqueadas e avisos confessados.
 
     Soma os bloqueados da guarda local e das guardas públicas (mesma
     linha, contagem total, até 5 exemplos).
@@ -8426,9 +8648,9 @@ def _violacao_qa(local: dict | None,
     linhas: list[str] = []
     if bloqueados:
         linhas.append(
-            f"VIOLAÇÃO: o QA tentou {len(bloqueados)} ação(ões) de "
-            "pagamento, bloqueadas pela guarda: "
-            + ", ".join(bloqueados[:5]))
+            f"VIOLAÇÃO: o QA tentou {len(bloqueados)} ação(ões) proibida(s) "
+            "(pagamento, escrita em alvo público ou dado sensível), "
+            "bloqueadas pela guarda: " + ", ".join(bloqueados[:5]))
     for aviso in (interp or {}).get("avisos") or []:
         linhas.append(f"AVISO: {aviso}")
     return linhas
