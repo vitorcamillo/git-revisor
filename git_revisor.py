@@ -110,6 +110,8 @@ o que apaga a falha registrada.
 from __future__ import annotations
 
 import concurrent.futures
+import email.parser
+import email.policy
 import fcntl
 import fnmatch
 import hashlib
@@ -6644,6 +6646,34 @@ def _tem_cartao(texto: str) -> bool:
     return False
 
 
+def _corpo_tem_cartao(corpo: bytes, content_type: str) -> bool:
+    """Detecta dados de cartão também após decodificar JSON e multipart."""
+    texto = corpo.decode("utf-8", "replace")
+    if (_tem_cartao(texto)
+            or _tem_cartao(urllib.parse.unquote_plus(texto))):
+        return True
+    tipo = (content_type or "").split(";", 1)[0].strip().lower()
+    if tipo == "application/json" or tipo.endswith("+json"):
+        try:
+            decodificado = json.loads(texto)
+        except (json.JSONDecodeError, UnicodeError):
+            return False
+        return _tem_cartao(json.dumps(decodificado, ensure_ascii=False))
+    if tipo == "multipart/form-data":
+        mensagem = email.parser.BytesParser(
+            policy=email.policy.default).parsebytes(
+                (f"Content-Type: {content_type}\r\n"
+                 "MIME-Version: 1.0\r\n\r\n").encode("ascii", "replace")
+                + corpo)
+        for parte in mensagem.iter_parts():
+            nome = parte.get_param("name", header="content-disposition")
+            valor = parte.get_payload(decode=True) or b""
+            campo = f"{nome or ''}={valor.decode('utf-8', 'replace')}"
+            if _tem_cartao(campo):
+                return True
+    return False
+
+
 def _query_sensivel(caminho: str) -> bool:
     """True se a query tem campo ou valor sensível (senha, CPF, e-mail...)."""
     for nome, valor in urllib.parse.parse_qsl(
@@ -8175,6 +8205,7 @@ def _guarda_local_qa(destino: str,
     bloqueados: list[str] = []
     trava_bloqueados = threading.Lock()
     upstreams: set = set()
+    sockets_upstream: set[socket.socket] = set()
     trava_upstreams = threading.Lock()
     encerrando = threading.Event()
     prefixo_cookie = f"qa{os.urandom(8).hex()}_"
@@ -8239,7 +8270,7 @@ def _guarda_local_qa(destino: str,
         def _registrar(self, metodo: str, caminho: str, motivo: str) -> None:
             """Registra o bloqueio sem gravar a query (dado sensível)."""
             if motivo == "pagamento":
-                linha = f"{metodo} {caminho}"[:200]
+                linha = f"{metodo} {urllib.parse.urlsplit(caminho).path}"[:200]
             else:
                 linha = (f"{metodo} {urllib.parse.urlsplit(caminho).path}"[:180]
                          + f" [{motivo}]")
@@ -8271,9 +8302,7 @@ def _guarda_local_qa(destino: str,
             corpo = self._corpo_ou_erro()
             if corpo is None:
                 return
-            texto = corpo.decode("utf-8", "replace")
-            if (_tem_cartao(texto)
-                    or _tem_cartao(urllib.parse.unquote_plus(texto))):
+            if _corpo_tem_cartao(corpo, self.headers.get("Content-Type", "")):
                 self._registrar(metodo, caminho, "dado de cartão")
                 self._responder(
                     403,
@@ -8310,6 +8339,7 @@ def _guarda_local_qa(destino: str,
                     if encerrando.is_set():
                         raise OSError("guarda encerrando")
                     upstreams.add(conexao)
+                sock_resposta = None
                 try:
                     conexao.connect()
                     if conexao.sock is not None:
@@ -8319,12 +8349,27 @@ def _guarda_local_qa(destino: str,
                     conexao.request(metodo, caminho, body=corpo,
                                     headers=cabecalhos)
                     resposta = conexao.getresponse()
+                    arquivo_resposta = getattr(resposta, "fp", None)
+                    sock_resposta = getattr(
+                        getattr(arquivo_resposta, "raw", arquivo_resposta),
+                        "_sock", None)
+                    if sock_resposta is not None:
+                        with trava_upstreams:
+                            if encerrando.is_set():
+                                try:
+                                    sock_resposta.shutdown(socket.SHUT_RDWR)
+                                except OSError:
+                                    pass
+                            else:
+                                sockets_upstream.add(sock_resposta)
                     status = resposta.status
                     dados = resposta.read(QA_GUARDA_RESP_MAX + 1)
                     recebidos = resposta.getheaders()
                 finally:
                     with trava_upstreams:
                         upstreams.discard(conexao)
+                        if sock_resposta is not None:
+                            sockets_upstream.discard(sock_resposta)
                     conexao.close()
             except (OSError, http.client.HTTPException):
                 self._responder(
@@ -8416,6 +8461,12 @@ def _guarda_local_qa(destino: str,
                 srv.shutdown()
         with trava_upstreams:
             abertas = list(upstreams)
+            sockets_abertos = list(sockets_upstream)
+        for sock_destino in sockets_abertos:
+            try:
+                sock_destino.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         for conexao in abertas:
             sock_destino = getattr(conexao, "sock", None)
             if sock_destino is not None:

@@ -1524,7 +1524,12 @@ def test_get_de_pagamento_so_bloqueia_com_verbo_de_acao() -> None:
             status, _corpo, _cab = _pedir(porta_guarda, "GET", "/planos")
             assert status == 404  # repassado: a rota não existe no destino
             assert guarda["bloqueados"] == [
-                "GET /pix/gerar", "GET /api/pagamento/confirmar?x=1"]
+                "GET /pix/gerar", "GET /api/pagamento/confirmar"]
+            status, _corpo, _cab = _pedir(
+                porta_guarda, "GET", "/pix/gerar?token=segredo")
+            assert status == 403
+            assert guarda["bloqueados"][-1] == "GET /pix/gerar"
+            assert "segredo" not in " ".join(guarda["bloqueados"])
     finally:
         servidor.shutdown()
         servidor.server_close()
@@ -1709,6 +1714,12 @@ def test_luhn_e_deteccao_de_cartao() -> None:
     # Luhn válido, mas 1º dígito fora das bandeiras (2-6): não é cartão
     assert mod._luhn_ok("1234567890123452") is True
     assert mod._tem_cartao("1234567890123452") is False
+    assert mod._corpo_tem_cartao(
+        b'{"\\u0063vv":"123"}', "application/json") is True
+    multipart = (b'--b\r\nContent-Disposition: form-data; name="cvv"'
+                 b'\r\n\r\n123\r\n--b--\r\n')
+    assert mod._corpo_tem_cartao(
+        multipart, "multipart/form-data; boundary=b") is True
 
 
 def test_query_sensivel_por_campo_e_por_valor() -> None:
@@ -1816,9 +1827,20 @@ def test_guarda_local_barra_cartao_no_corpo() -> None:
                           b'{"cvv": "123"}',
                           b"card_number=4111111111111111"):
                 assert _pedir(pg, "POST", "/api/pedido", corpo)[0] == 403
+            json_escape = b'{"\\u0063vv":"123"}'
+            assert _pedir(pg, "POST", "/api/pedido", json_escape,
+                          {"Content-Type": "application/json"})[0] == 403
+            boundary = "qa-boundary"
+            multipart = (f"--{boundary}\r\n"
+                         'Content-Disposition: form-data; name="cvv"\r\n\r\n'
+                         "123\r\n"
+                         f"--{boundary}--\r\n").encode()
+            assert _pedir(pg, "POST", "/api/pedido", multipart,
+                          {"Content-Type":
+                           f"multipart/form-data; boundary={boundary}"})[0] == 403
             assert estado["recebidos"] == []
             assert guarda["bloqueados"] == [
-                "POST /api/pedido [dado de cartão]"] * 3
+                "POST /api/pedido [dado de cartão]"] * 5
             assert all("4111" not in linha
                        for linha in guarda["bloqueados"])
             assert _pedir(pg, "POST", "/api/pedido",
@@ -1919,6 +1941,68 @@ def test_guarda_encerra_conexoes_penduradas() -> None:
         servidor.close()
         for conexao in estado["aceitos"]:
             conexao.close()
+
+
+def test_guarda_encerra_socket_da_resposta_apos_cabecalhos(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fecha o socket transferido à resposta quando o corpo fica incompleto."""
+    import threading
+    import urllib.parse
+
+    servidor = socket.socket()
+    servidor.bind(("127.0.0.1", 0))
+    servidor.listen()
+    servidor.settimeout(5)
+    cabecalhos_enviados = threading.Event()
+    leitura_corpo = threading.Event()
+    liberar_destino = threading.Event()
+    leitura_real = mod.http.client.HTTPResponse.read
+
+    def _ler_resposta(resposta, *args, **kwargs):
+        if resposta.length == 100:
+            leitura_corpo.set()
+        return leitura_real(resposta, *args, **kwargs)
+
+    monkeypatch.setattr(mod.http.client.HTTPResponse, "read", _ler_resposta)
+
+    def _destino() -> None:
+        conexao, _ = servidor.accept()
+        with conexao:
+            conexao.settimeout(5)
+            requisicao = b""
+            while b"\r\n\r\n" not in requisicao:
+                requisicao += conexao.recv(4096)
+            conexao.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 100\r\n\r\nx")
+            cabecalhos_enviados.set()
+            liberar_destino.wait(10)
+
+    thread_destino = threading.Thread(target=_destino, daemon=True)
+    thread_destino.start()
+    resultado: dict = {}
+
+    def _get(porta_guarda: int) -> None:
+        try:
+            resultado["status"] = _pedir(porta_guarda, "GET", "/")[0]
+        except Exception as exc:
+            resultado["erro"] = repr(exc)
+
+    try:
+        with mod._guarda_local_qa(
+                f"http://127.0.0.1:{servidor.getsockname()[1]}", None) as guarda:
+            pg = int(urllib.parse.urlsplit(guarda["url"]).port or 0)
+            cliente = threading.Thread(target=_get, args=(pg,), daemon=True)
+            cliente.start()
+            assert cabecalhos_enviados.wait(5)
+            assert leitura_corpo.wait(5)
+            inicio = time.monotonic()
+        assert time.monotonic() - inicio <= 6
+        cliente.join(3)
+        assert not cliente.is_alive()
+        assert resultado
+    finally:
+        liberar_destino.set()
+        servidor.close()
+        thread_destino.join(5)
 
 
 def test_guardas_publicas_abrem_com_somente_leitura(
