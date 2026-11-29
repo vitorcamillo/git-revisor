@@ -7629,8 +7629,9 @@ def _trocar_origem(texto: str, url: str, url_qa: str) -> str:
     """Troca no texto a origem de `url` (como escrita e normalizada).
 
     A origem como escrita cobre a URL sem porta explícita; a normalizada
-    cobre a forma `scheme://host:porta`. O lookahead exige o fim da origem,
-    sem casar hosts que apenas compartilham um prefixo.
+    cobre a forma `scheme://host:porta`. O lookahead recusa continuação de
+    host (`loja.com.br`, `loja.com-x`) ou porta (`:3000`), mas aceita aspas,
+    parêntese e ponto final de frase depois da origem.
     """
     partes = urllib.parse.urlsplit(url)
     destino = _origem_url(url_qa)
@@ -7644,7 +7645,8 @@ def _trocar_origem(texto: str, url: str, url_qa: str) -> str:
         origens.append(f"{partes.scheme}://{host}")
     for origem in origens:
         if origem:
-            texto = re.sub(re.escape(origem) + r"(?=[/?#\s]|$)", destino, texto)
+            texto = re.sub(re.escape(origem) + r"(?![\w-]|\.[\w-]|:\d)",
+                           destino, texto)
     return texto
 
 

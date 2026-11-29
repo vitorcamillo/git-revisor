@@ -971,6 +971,13 @@ def test_trocar_origem_sem_porta_e_sem_estragar_outra_porta() -> None:
         "https://loja.com/checkout", "https://loja.com:443",
         "http://127.0.0.1:19002")
     assert porta_padrao == "http://127.0.0.1:19002/checkout"
+    pontuado = mod._trocar_origem(
+        'abra "https://loja.com", (https://loja.com) e https://loja.com. '
+        "https://loja.com-x/a https://loja.com:8443/b",
+        "https://loja.com", "http://127.0.0.1:19003")
+    assert pontuado == (
+        'abra "http://127.0.0.1:19003", (http://127.0.0.1:19003) e '
+        "http://127.0.0.1:19003. https://loja.com-x/a https://loja.com:8443/b")
     local = {"ok": True, "url": "http://localhost/app",
              "url_qa": "http://127.0.0.1:19000/app", "conta": "seed:email"}
     prompt = mod.montar_prompt_qa(
