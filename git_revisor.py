@@ -7644,7 +7644,7 @@ def _trocar_origem(texto: str, url: str, url_qa: str) -> str:
         origens.append(f"{partes.scheme}://{host}")
     for origem in origens:
         if origem:
-            texto = re.sub(re.escape(origem) + r"(?=[/?#]|$)", destino, texto)
+            texto = re.sub(re.escape(origem) + r"(?=[/?#\s]|$)", destino, texto)
     return texto
 
 
