@@ -6655,7 +6655,7 @@ def _corpo_tem_cartao(corpo: bytes, content_type: str) -> bool:
     tipo = (content_type or "").split(";", 1)[0].strip().lower()
     if tipo == "application/json" or tipo.endswith("+json"):
         try:
-            decodificado = json.loads(texto)
+            decodificado = json.loads(corpo)
         except (json.JSONDecodeError, UnicodeError):
             return False
         return _tem_cartao(json.dumps(decodificado, ensure_ascii=False))

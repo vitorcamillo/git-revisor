@@ -1716,6 +1716,9 @@ def test_luhn_e_deteccao_de_cartao() -> None:
     assert mod._tem_cartao("1234567890123452") is False
     assert mod._corpo_tem_cartao(
         b'{"\\u0063vv":"123"}', "application/json") is True
+    json_utf16 = ('{"numero":"4111111111111111","cvv":"123"}'
+                  .encode("utf-16"))
+    assert mod._corpo_tem_cartao(json_utf16, "application/json") is True
     multipart = (b'--b\r\nContent-Disposition: form-data; name="cvv"'
                  b'\r\n\r\n123\r\n--b--\r\n')
     assert mod._corpo_tem_cartao(
