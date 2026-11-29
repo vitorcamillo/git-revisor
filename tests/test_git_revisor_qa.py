@@ -1061,8 +1061,9 @@ def test_espera_do_roteiro_antes_do_qa(
                'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n')
     monkeypatch.setenv("REVISOR_CMD_QA", qa)
     assert mod.cmd_qa(sha) == 0
-    assert len(dormiu) == 1
-    assert 40.0 <= dormiu[0] <= 42.0
+    longas = [s for s in dormiu if s >= 1]  # ignora o backoff do subprocess
+    assert len(longas) == 1
+    assert 40.0 <= longas[0] <= 42.0
 
 
 def test_espera_respeita_teto(
@@ -1079,8 +1080,9 @@ def test_espera_respeita_teto(
                'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n')
     monkeypatch.setenv("REVISOR_CMD_QA", qa)
     assert mod.cmd_qa(sha) == 0
-    assert len(dormiu) == 1
-    assert 98.0 <= dormiu[0] <= 100.0
+    longas = [s for s in dormiu if s >= 1]  # ignora o backoff do subprocess
+    assert len(longas) == 1
+    assert 98.0 <= longas[0] <= 100.0
 
 
 def test_qaPronto_ignora_espera_do_roteiro(
@@ -1098,7 +1100,8 @@ def test_qaPronto_ignora_espera_do_roteiro(
                'printf "%s\\n" "ACEITE: 1/1" "QA: APROVADO"\n')
     monkeypatch.setenv("REVISOR_CMD_QA", qa)
     assert mod.cmd_qa(sha) == 0
-    assert dormiu == []
+    # só a espera do roteiro conta: subprocess.wait(timeout) dorme em ms sob carga
+    assert [s for s in dormiu if s >= 1] == []
     assert "QA: APROVADO" in (_base_dir() / "qa" / f"{sha}.md").read_text(
         encoding="utf-8")
 

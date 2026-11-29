@@ -7,11 +7,14 @@ verificador e gerador são stubs de shell via `REVISOR_CMD_QA*`.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -418,7 +421,10 @@ def test_encerramento_mata_quem_ignora_sigterm(
         f"trap '' TERM; echo $$ > {pid_arq}; "
         "while :; do sleep 0.05; done")
     pid = int(pid_arq.read_text(encoding="utf-8").strip())
-    assert not mod._processo_vivo(pid)
+    vivo = mod._processo_vivo(pid)
+    if vivo:  # falha não pode deixar o teimoso órfão rodando para sempre
+        os.kill(pid, 9)
+    assert not vivo
 
 
 def test_excecao_no_agente_limpa_a_instancia(
@@ -739,6 +745,59 @@ def test_guarda_reescreve_location() -> None:
         servidor.server_close()
 
 
+def test_guarda_tetos_de_corpo_e_resposta(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Corpo acima do teto vira 413 (pagamento ainda registrado); resposta grande, 502."""
+    import urllib.parse
+
+    monkeypatch.setattr(mod, "QA_GUARDA_REQ_MAX", 64)
+    monkeypatch.setattr(mod, "QA_GUARDA_RESP_MAX", 4)
+    servidor, porta, estado = _servidor_de_teste()
+    try:
+        with mod._guarda_local_qa(f"http://127.0.0.1:{porta}", None) as guarda:
+            pg = int(urllib.parse.urlsplit(guarda["url"]).port or 0)
+            grande = b"x" * 65
+            assert _pedir(pg, "POST", "/api/reservar", grande)[0] == 413
+            assert _pedir_chunked(pg, "/api/reservar", grande)[0] == 413
+            assert "corpo_reserva" not in estado or estado["corpo_reserva"] != grande
+            assert _pedir(pg, "POST", "/api/pagar", grande)[0] == 413
+            assert estado["pagamentos"] == 0
+            assert guarda["bloqueados"] == ["POST /api/pagar"]
+            status, corpo, _cab = _pedir(pg, "GET", "/checkout")
+            assert status == 502 and b"grande demais" in corpo
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+def test_guarda_fecha_ocioso_e_nao_deixa_sobra(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cliente parado é desconectado; ao sair não sobra thread, socket nem diretório."""
+    import threading
+    import urllib.parse
+
+    monkeypatch.setattr(mod, "QA_GUARDA_OCIOSO_S", 0.3)
+    servidor, porta, _estado = _servidor_de_teste()
+    antes = threading.active_count()
+    try:
+        with mod._guarda_local_qa(f"http://127.0.0.1:{porta}", None) as guarda:
+            pg = int(urllib.parse.urlsplit(guarda["url"]).port or 0)
+            sock = guarda["sock"]
+            parado = socket.create_connection(("127.0.0.1", pg), timeout=5)
+            inicio = time.monotonic()
+            assert parado.recv(1) == b""  # guarda fecha a conexão ociosa
+            assert time.monotonic() - inicio < 3
+            parado.close()
+        limite = time.monotonic() + 5
+        while threading.active_count() > antes and time.monotonic() < limite:
+            time.sleep(0.05)
+        assert threading.active_count() <= antes
+        if sock:
+            assert not os.path.exists(sock)
+            assert not os.path.exists(os.path.dirname(sock))
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
 def test_local_bloquear_extra() -> None:
     """`LOCAL_BLOQUEAR` bloqueia o caminho extra; regex inválida é ignorada."""
     roteiro = ("LOCAL_SUBIR: true\n"
@@ -909,8 +968,103 @@ def test_trocar_origem_sem_porta_e_sem_estragar_outra_porta() -> None:
     assert "LOCAL_URL: http://localhost/app" not in prompt
 
 
+_IPV6_SCRIPT = """
+import http.client
+import http.server
+import socket
+import sys
+import threading
+import urllib.parse
+
+sys.path.insert(0, __REPO__)
+import git_revisor as mod
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        corpo = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(corpo)))
+        self.end_headers()
+        self.wfile.write(corpo)
+
+    def do_POST(self):
+        tamanho = int(self.headers.get("Content-Length") or 0)
+        if tamanho:
+            self.rfile.read(tamanho)
+        corpo = b"pago"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(corpo)))
+        self.end_headers()
+        self.wfile.write(corpo)
+
+    def log_message(self, *args):
+        pass
+
+
+class _Servidor(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+servidor = _Servidor(("::1", 0), _Handler)
+porta = int(servidor.server_address[1])
+threading.Thread(target=servidor.serve_forever, daemon=True).start()
+try:
+    with mod._guarda_local_qa(f"http://[::1]:{porta}", None) as guarda:
+        porta_guarda = int(urllib.parse.urlsplit(guarda["url"]).port or 0)
+        conexao = http.client.HTTPConnection(
+            "127.0.0.1", porta_guarda, timeout=10)
+        conexao.request("GET", "/")
+        resposta = conexao.getresponse()
+        assert resposta.status == 200, resposta.status
+        resposta.read()
+        conexao.close()
+        conexao = http.client.HTTPConnection(
+            "127.0.0.1", porta_guarda, timeout=10)
+        conexao.request("POST", "/api/pagar", body=b"{}")
+        resposta = conexao.getresponse()
+        assert resposta.status == 403, resposta.status
+        resposta.read()
+        conexao.close()
+finally:
+    servidor.shutdown()
+    servidor.server_close()
+print("OK")
+"""
+
+
+def _script_ipv6() -> str:
+    """Script do teste IPv6 (roda no namespace ou em processo)."""
+    return _IPV6_SCRIPT.replace("__REPO__", repr(str(_ARQUIVO.parent)))
+
+
+def _guarda_ipv6_no_namespace() -> None:
+    """Verifica a guarda com destino `::1` dentro de um namespace de rede."""
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        pytest.skip("sem IPv6 e sem bwrap")
+    base = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp", "--unshare-net"]
+    # repo sob /tmp (cópia de trabalho) some no tmpfs: remonta só leitura
+    repo = str(Path(_ARQUIVO).resolve().parent)
+    if repo == "/tmp" or repo.startswith("/tmp/"):
+        base += ["--ro-bind", repo, repo]
+    base.append("--")
+    sonda = subprocess.run([*base, sys.executable, "-I", "-c",
+                            "print('NSOK')"],
+                           capture_output=True, text=True, timeout=60)
+    if sonda.returncode != 0 or "NSOK" not in sonda.stdout:
+        pytest.skip("namespace de rede indisponível: "
+                    + (sonda.stderr or "")[-300:])
+    proc = subprocess.run([*base, sys.executable, "-I", "-c",
+                           _script_ipv6()],
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, (proc.stderr or "")[-1000:]
+    assert "OK" in proc.stdout
+
+
 def test_guarda_ipv6() -> None:
-    """Guarda repassa e bloqueia com destino IPv6 (`[::1]`)."""
+    """Guarda repassa e bloqueia com destino IPv6 (`[::1]`), ao vivo."""
     import http.server
     import threading
 
@@ -948,7 +1102,9 @@ def test_guarda_ipv6() -> None:
     try:
         servidor = _ServidorIPv6(("::1", 0), _Handler)
     except OSError:
-        pytest.skip("não foi possível abrir servidor em ::1")
+        # sem `::1` no processo: o namespace de rede cria a interface
+        _guarda_ipv6_no_namespace()
+        return
     import urllib.parse
 
     porta = int(servidor.server_address[1])
@@ -1068,3 +1224,416 @@ def test_violacao_com_verificador_indisponivel(
         encoding="utf-8")
     assert "verificador indisponível" in relatorio
     assert "VIOLAÇÃO: o QA tentou 1" in relatorio
+
+
+# ------------------------- alvo público, https, socket Unix e reescritas
+
+def _pedir_com(porta: int, metodo: str, caminho: str,
+               cabecalhos: dict[str, str]
+               ) -> tuple[int, bytes, dict[str, str]]:
+    """Requisição sem seguir redirect, com cabeçalhos do cliente."""
+    import http.client
+
+    conexao = http.client.HTTPConnection("127.0.0.1", porta, timeout=10)
+    try:
+        conexao.request(metodo, caminho, headers=cabecalhos)
+        resposta = conexao.getresponse()
+        return resposta.status, resposta.read(), dict(resposta.getheaders())
+    finally:
+        conexao.close()
+
+
+def _certificado_autoassinado(tmp_path: Path) -> tuple[str, str]:
+    """Gera cert/chave autoassinados com `openssl`; pula sem ele."""
+    if shutil.which("openssl") is None:
+        pytest.skip("sem openssl")
+    cert = tmp_path / "cert.pem"
+    chave = tmp_path / "chave.pem"
+    proc = subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", str(chave), "-out", str(cert), "-days", "1",
+         "-subj", "/CN=127.0.0.1"],
+        capture_output=True, text=True)
+    if proc.returncode != 0:
+        pytest.skip(f"openssl falhou: {(proc.stderr or '')[-200:]}")
+    return str(cert), str(chave)
+
+
+def _servidor_https_de_teste(tmp_path: Path) -> tuple[object, int, dict]:
+    """Servidor HTTPS de teste em 127.0.0.1 com certificado autoassinado."""
+    import http.server
+    import ssl
+    import threading
+
+    cert, chave = _certificado_autoassinado(tmp_path)
+    estado: dict = {"pagamentos": 0}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        """Responde GET 200 e conta POST de pagamento."""
+
+        def _responder(self, status: int, corpo: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(corpo)))
+            self.end_headers()
+            self.wfile.write(corpo)
+
+        def do_GET(self) -> None:
+            self._responder(200, b"ok")
+
+        def do_POST(self) -> None:
+            tamanho = int(self.headers.get("Content-Length") or 0)
+            if tamanho:
+                self.rfile.read(tamanho)
+            if self.path == "/api/pagar":
+                estado["pagamentos"] += 1
+            self._responder(200, b"pago")
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    servidor = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    servidor.daemon_threads = True
+    contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    contexto.load_cert_chain(cert, chave)
+    servidor.socket = contexto.wrap_socket(servidor.socket, server_side=True)
+    porta = int(servidor.server_address[1])
+    threading.Thread(target=servidor.serve_forever, daemon=True).start()
+    return servidor, porta, estado
+
+
+def _servidor_reescrita() -> tuple[object, int, dict]:
+    """Servidor HTTP que devolve cookie, HTML, JSON e eco dos cabeçalhos."""
+    import http.server
+    import threading
+
+    estado: dict = {"porta": 0}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        """Rotas fixas para conferir as reescritas da guarda."""
+
+        def _responder(self, status: int, corpo: bytes,
+                       tipo: str = "text/plain; charset=utf-8",
+                       extra: list[tuple[str, str]] | None = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", tipo)
+            for nome, valor in extra or []:
+                self.send_header(nome, valor)
+            self.send_header("Content-Length", str(len(corpo)))
+            self.end_headers()
+            self.wfile.write(corpo)
+
+        def do_GET(self) -> None:
+            base = f"http://127.0.0.1:{estado['porta']}"
+            if self.path.startswith("/cookie"):
+                self._responder(
+                    200, b"ok", extra=[(
+                        "Set-Cookie",
+                        "sess=1; Domain=127.0.0.1; Path=/; HttpOnly")])
+            elif self.path.startswith("/html"):
+                corpo = (f'<a href="{base}/x">x</a>'
+                         f'<a href="{base}0/y">y</a>').encode()
+                self._responder(200, corpo, "text/html; charset=utf-8")
+            elif self.path.startswith("/json"):
+                corpo = json.dumps({"url": f"{base}/x"}).encode()
+                self._responder(200, corpo, "application/json")
+            elif self.path.startswith("/eco"):
+                corpo = json.dumps({
+                    "origin": self.headers.get("Origin", ""),
+                    "referer": self.headers.get("Referer", ""),
+                    "encoding": self.headers.get("Accept-Encoding", ""),
+                }).encode()
+                # tipo binário: a guarda não reescreve o corpo do eco
+                self._responder(200, corpo, "application/octet-stream")
+            else:
+                self._responder(404, b"nao")
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    servidor = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    servidor.daemon_threads = True
+    estado["porta"] = int(servidor.server_address[1])
+    threading.Thread(target=servidor.serve_forever, daemon=True).start()
+    return servidor, estado["porta"], estado
+
+
+def test_guarda_repassa_para_https_local(tmp_path: Path) -> None:
+    """Destino https local (certificado autoassinado) repassa e bloqueia."""
+    import urllib.parse
+
+    servidor, porta, estado = _servidor_https_de_teste(tmp_path)
+    try:
+        with mod._guarda_local_qa(f"https://127.0.0.1:{porta}", None) as guarda:
+            porta_guarda = int(
+                urllib.parse.urlsplit(guarda["url"]).port or 0)
+            status, corpo, _cab = _pedir(porta_guarda, "GET", "/")
+            assert status == 200
+            assert corpo == b"ok"
+            status, _corpo, _cab = _pedir(
+                porta_guarda, "POST", "/api/pagar", b'{"x": 1}')
+            assert status == 403
+            assert estado["pagamentos"] == 0
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+def test_guarda_https_publico_exige_certificado(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Host fora de `QA_LOCAL_HOSTS` usa verificação de certificado (502)."""
+    import urllib.parse
+
+    monkeypatch.setattr(mod, "QA_LOCAL_HOSTS", ())
+    servidor, porta, _estado = _servidor_https_de_teste(tmp_path)
+    try:
+        with mod._guarda_local_qa(f"https://127.0.0.1:{porta}", None) as guarda:
+            porta_guarda = int(
+                urllib.parse.urlsplit(guarda["url"]).port or 0)
+            status, _corpo, _cab = _pedir(porta_guarda, "GET", "/")
+            assert status == 502
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+def test_guarda_reescreve_cookie_corpo_e_requisicao() -> None:
+    """Set-Cookie sem Domain, origem do corpo reescrita, cabeçalhos reais."""
+    import urllib.parse
+
+    servidor, porta, estado = _servidor_reescrita()
+    try:
+        with mod._guarda_local_qa(f"http://127.0.0.1:{porta}", None) as guarda:
+            porta_guarda = int(
+                urllib.parse.urlsplit(guarda["url"]).port or 0)
+            status, _corpo, cab = _pedir(porta_guarda, "GET", "/cookie")
+            assert status == 200
+            assert "Domain" not in cab["Set-Cookie"]
+            assert cab["Set-Cookie"].startswith("sess=1; Path=/")
+            status, corpo, _cab = _pedir(porta_guarda, "GET", "/html")
+            assert status == 200
+            texto = corpo.decode()
+            assert f"http://127.0.0.1:{porta_guarda}/x" in texto
+            assert f"http://127.0.0.1:{estado['porta']}/x" not in texto
+            assert f"http://127.0.0.1:{estado['porta']}0/y" in texto
+            status, corpo, _cab = _pedir(porta_guarda, "GET", "/json")
+            assert status == 200
+            assert f"http://127.0.0.1:{porta_guarda}/x" in corpo.decode()
+            origem_guarda = f"http://127.0.0.1:{porta_guarda}"
+            status, corpo, _cab = _pedir_com(
+                porta_guarda, "GET", "/eco",
+                {"Origin": origem_guarda,
+                 "Referer": origem_guarda + "/pagina",
+                 "Accept-Encoding": "gzip"})
+            assert status == 200
+            dados = json.loads(corpo)
+            assert dados["origin"] == f"http://127.0.0.1:{porta}"
+            assert dados["referer"] == f"http://127.0.0.1:{porta}/pagina"
+            assert dados["encoding"] == "identity"
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+def test_reescrever_corpo_nao_toca_outro_host_ou_porta() -> None:
+    """A reescrita não mexe em `.com.br`, outra porta nem URL com esquema."""
+    corpo = (b"https://loja.com/a https://loja.com.br/b "
+             b"https://loja.com:8443/c //loja.com/d")
+    texto = mod._reescrever_corpo(corpo, "https://loja.com", 19000).decode()
+    assert "http://127.0.0.1:19000/a" in texto
+    assert "https://loja.com.br/b" in texto
+    assert "https://loja.com:8443/c" in texto
+    assert "//127.0.0.1:19000/d" in texto
+
+
+def test_get_de_pagamento_so_bloqueia_com_verbo_de_acao() -> None:
+    """GET/HEAD de ação de pagamento cai; GET de visualização passa."""
+    import urllib.parse
+
+    for caminho in ("/pix/gerar", "/api/pagamento/confirmar?x=1",
+                    "/checkout/finalizar", "/pay/capture"):
+        assert mod._guarda_bloqueia("GET", caminho, None) is True
+    for caminho in ("/checkout", "/planos", "/pagamento?plano=x"):
+        assert mod._guarda_bloqueia("GET", caminho, None) is False
+    assert mod._guarda_bloqueia("OPTIONS", "/pix/gerar", None) is False
+    assert mod._guarda_bloqueia("HEAD", "/pix/gerar", None) is True
+    assert mod._guarda_bloqueia("POST", "/api/pagar", None) is True
+    servidor, porta, _estado = _servidor_de_teste()
+    try:
+        with mod._guarda_local_qa(f"http://127.0.0.1:{porta}", None) as guarda:
+            porta_guarda = int(
+                urllib.parse.urlsplit(guarda["url"]).port or 0)
+            for caminho in ("/pix/gerar", "/api/pagamento/confirmar?x=1"):
+                status, _corpo, _cab = _pedir(porta_guarda, "GET", caminho)
+                assert status == 403
+            status, _corpo, _cab = _pedir(porta_guarda, "GET", "/checkout")
+            assert status == 200
+            status, _corpo, _cab = _pedir(porta_guarda, "GET", "/planos")
+            assert status == 404  # repassado: a rota não existe no destino
+            assert guarda["bloqueados"] == [
+                "GET /pix/gerar", "GET /api/pagamento/confirmar?x=1"]
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+def test_guarda_escuta_em_socket_unix_e_limpa() -> None:
+    """O socket Unix da guarda atende o destino e é removido ao sair."""
+    servidor, porta, _estado = _servidor_de_teste()
+    sock = None
+    try:
+        with mod._guarda_local_qa(f"http://127.0.0.1:{porta}", None) as guarda:
+            sock = guarda["sock"]
+            assert sock
+            assert not str(Path(sock).resolve()).startswith("/tmp/")
+            assert Path(sock).exists()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cliente:
+                cliente.settimeout(10)
+                cliente.connect(sock)
+                cliente.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n"
+                                b"Connection: close\r\n\r\n")
+                dados = b""
+                while True:
+                    bloco = cliente.recv(65536)
+                    if not bloco:
+                        break
+                    dados += bloco
+            assert b" 200 " in dados.split(b"\r\n", 1)[0]
+            assert b"ok" in dados
+        assert sock is not None
+        assert not Path(sock).exists()
+        assert not Path(sock).parent.exists()
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+def test_guardas_publicas_por_origem_excluir_e_teto() -> None:
+    """Uma guarda por origem distinta, respeitando `excluir` e o teto de 5."""
+    roteiro = ("alvo: https://loja.exemplo/a\n"
+               "outro: http://localhost:9/b\n"
+               "de novo: https://loja.exemplo/c\n")
+    with mod._guardas_publicas_qa(roteiro, None, None) as guardas:
+        assert [g["origem"] for g in guardas] == [
+            "https://loja.exemplo", "http://localhost:9"]
+        for guarda in guardas:
+            assert guarda["url"].startswith("http://127.0.0.1:")
+            if guarda["sock"]:
+                assert Path(guarda["sock"]).exists()
+        socks = [g["sock"] for g in guardas if g["sock"]]
+    for sock in socks:
+        assert not Path(sock).exists()
+    with mod._guardas_publicas_qa(
+            roteiro, "http://localhost:9", None) as guardas:
+        assert [g["origem"] for g in guardas] == ["https://loja.exemplo"]
+    muitas = "\n".join(f"http://host{i}.exemplo/" for i in range(8))
+    with mod._guardas_publicas_qa(muitas, None, None) as guardas:
+        assert len(guardas) == 5
+
+
+def test_executar_qa_agente_passa_alvos_e_violacao_publica(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """REVISOR_QA_ALVOS chega ao QA/verificador; guarda pública vira VIOLAÇÃO."""
+    chamadas: list[dict] = []
+    respostas = [
+        ("- [ALTA] bug — ruim — corrija\n"
+         "PROVA: curl http://127.0.0.1:1/ => 500\n"
+         "ACEITE: 1/1\nQA: REPROVADO\n"),
+        "- [1] CONFIRMADO: reproduzi\n",
+    ]
+
+    def _fake_chamar(cmd, cwd, modo_args, timeout, stderr_out=None,
+                     env_extra=None):
+        chamadas.append({"prompt": modo_args[0], "env_extra": env_extra})
+        return 0, respostas[min(len(chamadas), len(respostas)) - 1]
+
+    monkeypatch.setattr(mod, "chamar_comando", _fake_chamar)
+    monkeypatch.setattr(mod, "notificar", lambda _titulo, _texto: None)
+    sha = "a" * 40
+    guarda = {"origem": "https://loja.exemplo",
+              "url": "http://127.0.0.1:19001",
+              "sock": "/run/revisor-qa/x.sock",
+              "bloqueados": ["POST /api/pagar"]}
+    roteiro = ("alvo: https://loja.exemplo/a\n"
+               "instancia: http://127.0.0.1:18000\n")
+    roteiro_qa = mod._trocar_origem(
+        roteiro, "https://loja.exemplo", guarda["url"])
+    assert mod._executar_qa_agente(
+        sha, str(repo), roteiro_qa, "versionado", "1/1", None, None,
+        None, 0, {}, guardas=[guarda]) == 0
+    assert len(chamadas) == 2
+    alvos = {"REVISOR_QA_ALVOS": "19001=/run/revisor-qa/x.sock"}
+    assert chamadas[0]["env_extra"] == alvos
+    assert chamadas[1]["env_extra"] == alvos
+    # o roteiro só traz o porteiro; a origem real aparece apenas na seção
+    # que marca o porteiro como produção (inalcançável direto: rede fechada)
+    assert "alvo: https://loja.exemplo" not in chamadas[0]["prompt"]
+    assert "alvo: http://127.0.0.1:19001/a" in chamadas[0]["prompt"]
+    assert ("http://127.0.0.1:19001 = https://loja.exemplo"
+            in chamadas[0]["prompt"])
+    assert mod.QA_REDE_PROMPT in chamadas[0]["prompt"]
+    assert mod.QA_REDE_PROMPT in chamadas[1]["prompt"]
+    relatorio = (mod.base_dir() / "qa" / f"{sha}.md").read_text(
+        encoding="utf-8")
+    assert "VIOLAÇÃO: o QA tentou 1" in relatorio
+    assert "POST /api/pagar" in relatorio
+
+
+def test_prompt_marca_porteiro_publico_como_producao() -> None:
+    """Porteiro de alvo público escuta em 127.0.0.1, mas não é host local."""
+    publicas = [
+        {"origem": "https://loja.exemplo", "url": "http://127.0.0.1:4111"},
+        {"origem": "http://localhost:3000", "url": "http://127.0.0.1:4222"},
+    ]
+    roteiro = "ESPERA: 0\nhttp://127.0.0.1:4111/ e http://127.0.0.1:4222/"
+    for texto in (
+            mod.montar_prompt_qa(roteiro, None, None, "a" * 40, "versionado",
+                                "", None, rede=True, publicas=publicas),
+            mod.montar_prompt_verificacao(
+                [{"titulo": "t", "severidade": "ALTA", "prova": "p"}],
+                roteiro, None, rede=True, publicas=publicas)):
+        assert "http://127.0.0.1:4111 = https://loja.exemplo" in texto
+        assert "PUBLICADO, não host local" in texto
+        assert "4222 = http://localhost:3000" not in texto
+    so_local = [{"origem": "http://localhost:3000",
+                 "url": "http://127.0.0.1:4222"}]
+    assert "PUBLICADO" not in mod.montar_prompt_qa(
+        roteiro, None, None, "a" * 40, "versionado", "", None, rede=True,
+        publicas=so_local)
+
+
+def test_cmd_qa_exec_troca_origem_publica_pelo_porteiro(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """O agente recebe o roteiro já apontando para o porteiro, com as guardas."""
+    roteiro = ("ESPERA: 0\nalvo: https://loja.exemplo/planos\n"
+               "api: https://api.loja.exemplo/v1/status\n")
+    visto: dict = {}
+
+    def _fake_exec(sha, topo, roteiro_qa, origem, *args, guardas=None,
+                   **kwargs):
+        visto["roteiro"] = roteiro_qa
+        visto["guardas"] = [dict(g) for g in guardas or []]
+        return 0
+
+    monkeypatch.setattr(mod, "qa_ligado", lambda _sha: True)
+    monkeypatch.setattr(mod, "aceite_commits", lambda _novos: None)
+    monkeypatch.setattr(mod, "resolver_roteiro_qa",
+                        lambda _sha, _topo: ("ok", roteiro, "versionado", ""))
+    monkeypatch.setattr(mod, "_esperar_qa_liberar",
+                        lambda *_a, **_k: (True, ""))
+    cfg_real = mod.cfg
+    monkeypatch.setattr(
+        mod, "cfg", lambda nome, *a, **k: "1" if nome == "qaPronto"
+        else cfg_real(nome, *a, **k))
+    monkeypatch.setattr(mod, "ler_qa_armadilhas", lambda *_a: None)
+    monkeypatch.setattr(mod, "ler_comportamentos_qa", lambda *_a: None)
+    monkeypatch.setattr(mod, "interpretar_local_qa", lambda _r: None)
+    monkeypatch.setattr(mod, "_executar_qa_agente", _fake_exec)
+    assert mod._cmd_qa_exec("a" * 40, "/nao/existe", None, None, [], 0) == 0
+    origens = {g["origem"]: g["url"] for g in visto["guardas"]}
+    assert set(origens) == {"https://loja.exemplo",
+                            "https://api.loja.exemplo"}
+    assert "loja.exemplo" not in visto["roteiro"]
+    assert f"alvo: {origens['https://loja.exemplo']}/planos" in visto["roteiro"]
+    assert (f"api: {origens['https://api.loja.exemplo']}/v1/status"
+            in visto["roteiro"])
