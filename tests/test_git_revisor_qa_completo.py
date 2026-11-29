@@ -658,13 +658,15 @@ def _servidor_de_teste() -> tuple[object, int, dict]:
 
 
 def _pedir(porta: int, metodo: str, caminho: str,
-           corpo: bytes | None = None) -> tuple[int, bytes, dict[str, str]]:
+           corpo: bytes | None = None,
+           cabecalhos: dict[str, str] | None = None
+           ) -> tuple[int, bytes, dict[str, str]]:
     """Faz uma requisição sem seguir redirect e devolve status/corpo/cabeçalhos."""
     import http.client
 
     conexao = http.client.HTTPConnection("127.0.0.1", porta, timeout=10)
     try:
-        conexao.request(metodo, caminho, body=corpo)
+        conexao.request(metodo, caminho, body=corpo, headers=cabecalhos or {})
         resposta = conexao.getresponse()
         dados = resposta.read()
         cabecalhos = dict(resposta.getheaders())
@@ -960,6 +962,15 @@ def test_trocar_origem_sem_porta_e_sem_estragar_outra_porta() -> None:
     assert "http://127.0.0.1:19000/app" in trocado
     assert "LOCAL_URL: http://localhost/" not in trocado
     assert "http://localhost:3000/x" in trocado
+    prefixo_comum = mod._trocar_origem(
+        "https://loja.com.br/b https://loja.com/checkout",
+        "https://loja.com", "http://127.0.0.1:19001")
+    assert prefixo_comum == (
+        "https://loja.com.br/b http://127.0.0.1:19001/checkout")
+    porta_padrao = mod._trocar_origem(
+        "https://loja.com/checkout", "https://loja.com:443",
+        "http://127.0.0.1:19002")
+    assert porta_padrao == "http://127.0.0.1:19002/checkout"
     local = {"ok": True, "url": "http://localhost/app",
              "url_qa": "http://127.0.0.1:19000/app", "conta": "seed:email"}
     prompt = mod.montar_prompt_qa(
@@ -1307,7 +1318,7 @@ def _servidor_reescrita() -> tuple[object, int, dict]:
     import http.server
     import threading
 
-    estado: dict = {"porta": 0}
+    estado: dict = {"porta": 0, "cookie": ""}
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         """Rotas fixas para conferir as reescritas da guarda."""
@@ -1326,10 +1337,14 @@ def _servidor_reescrita() -> tuple[object, int, dict]:
         def do_GET(self) -> None:
             base = f"http://127.0.0.1:{estado['porta']}"
             if self.path.startswith("/cookie"):
+                valor = self.path.partition("/cookie-")[2] or "1"
                 self._responder(
                     200, b"ok", extra=[(
                         "Set-Cookie",
-                        "sess=1; Domain=127.0.0.1; Path=/; HttpOnly")])
+                        f"sess={valor}; Domain=127.0.0.1; Path=/; HttpOnly")])
+            elif self.path.startswith("/echo-cookie"):
+                estado["cookie"] = self.headers.get("Cookie", "")
+                self._responder(200, estado["cookie"].encode())
             elif self.path.startswith("/html"):
                 corpo = (f'<a href="{base}/x">x</a>'
                          f'<a href="{base}0/y">y</a>').encode()
@@ -1409,7 +1424,7 @@ def test_guarda_reescreve_cookie_corpo_e_requisicao() -> None:
             status, _corpo, cab = _pedir(porta_guarda, "GET", "/cookie")
             assert status == 200
             assert "Domain" not in cab["Set-Cookie"]
-            assert cab["Set-Cookie"].startswith("sess=1; Path=/")
+            assert re.match(r"qa[0-9a-f]+_sess=1; Path=/", cab["Set-Cookie"])
             status, corpo, _cab = _pedir(porta_guarda, "GET", "/html")
             assert status == 200
             texto = corpo.decode()
@@ -1430,6 +1445,37 @@ def test_guarda_reescreve_cookie_corpo_e_requisicao() -> None:
             assert dados["origin"] == f"http://127.0.0.1:{porta}"
             assert dados["referer"] == f"http://127.0.0.1:{porta}/pagina"
             assert dados["encoding"] == "identity"
+    finally:
+        servidor.shutdown()
+        servidor.server_close()
+
+
+def test_guardas_isolam_cookies_entre_alvos() -> None:
+    """Cookies de uma guarda não são enviados ao destino de outra."""
+    import urllib.parse
+
+    servidor, porta, estado = _servidor_reescrita()
+    try:
+        with mod._guarda_local_qa(f"http://127.0.0.1:{porta}", None) as g1:
+            with mod._guarda_local_qa(f"http://127.0.0.1:{porta}", None) as g2:
+                p1 = int(urllib.parse.urlsplit(g1["url"]).port or 0)
+                p2 = int(urllib.parse.urlsplit(g2["url"]).port or 0)
+                c1 = _pedir(p1, "GET", "/cookie-a")[2]["Set-Cookie"]
+                c2 = _pedir(p2, "GET", "/cookie-b")[2]["Set-Cookie"]
+                c1 = c1.split(";", 1)[0]
+                c2 = c2.split(";", 1)[0]
+                assert c1.split("=", 1)[0] != c2.split("=", 1)[0]
+                todos = f"{c1}; {c2}"
+                recebido = _pedir(
+                    p1, "GET", "/echo-cookie",
+                    cabecalhos={"Cookie": todos})[1]
+                assert recebido == b"sess=a"
+                assert estado["cookie"] == "sess=a"
+                recebido = _pedir(
+                    p2, "GET", "/echo-cookie",
+                    cabecalhos={"Cookie": todos})[1]
+                assert recebido == b"sess=b"
+                assert estado["cookie"] == "sess=b"
     finally:
         servidor.shutdown()
         servidor.server_close()

@@ -7629,14 +7629,22 @@ def _trocar_origem(texto: str, url: str, url_qa: str) -> str:
     """Troca no texto a origem de `url` (como escrita e normalizada).
 
     A origem como escrita cobre a URL sem porta explícita; a normalizada
-    cobre a forma `scheme://host:porta`. O lookahead evita estragar outra
-    porta que comece com a origem real (`http://localhost:3000`).
+    cobre a forma `scheme://host:porta`. O lookahead exige o fim da origem,
+    sem casar hosts que apenas compartilham um prefixo.
     """
     partes = urllib.parse.urlsplit(url)
     destino = _origem_url(url_qa)
-    for origem in (f"{partes.scheme}://{partes.netloc}", _origem_url(url)):
+    origens = [f"{partes.scheme}://{partes.netloc}", _origem_url(url)]
+    porta = partes.port
+    porta_padrao = 443 if partes.scheme.lower() == "https" else 80
+    if porta == porta_padrao:
+        host = partes.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        origens.append(f"{partes.scheme}://{host}")
+    for origem in origens:
         if origem:
-            texto = re.sub(re.escape(origem) + r"(?![:\d])", destino, texto)
+            texto = re.sub(re.escape(origem) + r"(?=[/?#]|$)", destino, texto)
     return texto
 
 
@@ -7880,6 +7888,24 @@ def _sem_domain_cookie(valor: str) -> str:
     return re.sub(r";\s*domain=[^;]*", "", valor, flags=re.IGNORECASE)
 
 
+def _isolar_cookie_resposta(valor: str, prefixo: str) -> str:
+    """Prefixa o nome do cookie para separá-lo dos demais alvos locais."""
+    nome, separador, resto = valor.partition("=")
+    if not separador:
+        return valor
+    return f"{prefixo}{nome}={resto}"
+
+
+def _cookies_da_guarda(valor: str, prefixo: str) -> str:
+    """Retorna ao destino somente cookies namespaced por esta guarda."""
+    cookies: list[str] = []
+    for item in valor.split(";"):
+        nome, separador, resto = item.strip().partition("=")
+        if separador and nome.startswith(prefixo):
+            cookies.append(f"{nome[len(prefixo):]}={resto}")
+    return "; ".join(cookies)
+
+
 def _origem_escrita(url: str) -> str:
     """Origem `scheme://netloc` como escrita na URL (sem porta padrão)."""
     partes = urllib.parse.urlsplit(url)
@@ -7981,6 +8007,7 @@ def _guarda_local_qa(destino: str,
             contexto_tls.verify_mode = ssl.CERT_NONE
     bloqueados: list[str] = []
     trava_bloqueados = threading.Lock()
+    prefixo_cookie = f"qa{os.urandom(8).hex()}_"
     porta_guarda = 0
     origem_guarda = ""
 
@@ -8066,6 +8093,10 @@ def _guarda_local_qa(destino: str,
                     continue
                 if minusculo == "accept-encoding":
                     continue  # o upstream recebe sempre identity
+                if minusculo == "cookie":
+                    valor = _cookies_da_guarda(valor, prefixo_cookie)
+                    if not valor:
+                        continue
                 if minusculo in ("origin", "referer"):
                     valor = _reescrever_requisicao(
                         valor, origem_guarda, escrita_destino)
@@ -8110,7 +8141,8 @@ def _guarda_local_qa(destino: str,
                         valor, origem_destino, partes_destino.scheme,
                         porta_guarda)
                 elif minusculo == "set-cookie":
-                    valor = _sem_domain_cookie(valor)
+                    valor = _isolar_cookie_resposta(
+                        _sem_domain_cookie(valor), prefixo_cookie)
                 elif minusculo == "content-type":
                     tipo = valor
                 elif minusculo == "content-encoding":
