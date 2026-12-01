@@ -126,6 +126,26 @@ def test_selecionado_pyproject_forca_completo(
     assert any("arquivo de build/config alterado" in l for l in logs)
 
 
+def test_so_herdados_nao_forca_completo_por_build(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Push só com aprovação reaproveitada: build/config não refaz o completo."""
+    _git(repo, "config", "revisor.check", "@ /usr/bin/python3 -m pytest -q")
+    _git(repo, "config", "revisor.checkFinal", "selecionado")
+    _commit(repo, {"tests/test_x.py": "def test_a():\n    assert True\n",
+                   "pyproject.toml": "[project]\nname = 'x'\n"},
+            "feat: base")
+    sha = _commit(repo, {"pyproject.toml": "[project]\nname = 'y'\n",
+                         "tests/test_x.py": "def test_a():\n    assert 1\n"},
+                  "chore: pyproject")
+    logs: list[str] = []
+    monkeypatch.setattr(mod, "log", logs.append)
+    estado = _capturar_execucao(monkeypatch)
+    ok, rel = mod.rodar_checks(sha, str(repo), so_herdados=True)
+    assert ok is True and rel == ""
+    assert estado["rotulo"] == "check-selecionado"
+    assert any("aprovação reaproveitada" in l for l in logs)
+
+
 def test_selecionado_check_nao_selecionavel_roda_original(
         repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`selecionado` com comando sem seleção: roda o comando original."""

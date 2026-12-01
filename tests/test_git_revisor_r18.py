@@ -155,9 +155,27 @@ def test_marcar_aprovado_grava_patch_e_herda(repo: Path) -> None:
     mod.marcar_aprovado(outro1, "ok", familia="glm")
     outro2 = _commit(repo, {"o2.txt": "2\n"}, "feat: o2")
     mod.marcar_aprovado(outro2, "ok", familia=None)
-    outro3 = _commit(repo, {"o3.txt": "3\n"}, "feat: o3")
-    mod.marcar_aprovado(outro3, "ok", familia="codex", requer=original)
     assert set(pasta.iterdir()) == antes
+
+
+def test_condicional_herda_so_com_o_conserto_no_push(repo: Path) -> None:
+    """Lote consertado (R requer F) rebaseado: R' herda só se F' vai junto."""
+    base = _commit(repo, {"a.txt": "base\n"}, "base A")
+    ruim = _commit(repo, {"r.txt": "ruim\n"}, "feat: r")
+    conserto = _commit(repo, {"f.txt": "conserto\n"}, "fix: ajustes de r")
+    mod.marcar_aprovado(conserto, "ok", familia="codex")
+    mod.marcar_aprovado(ruim, "ok", familia="codex", requer=conserto)
+    _git(repo, "reset", "-q", "--hard", base)
+    _commit(repo, {"z.txt": "conteudo z\n"}, "feat: z")
+    _git(repo, "cherry-pick", ruim, conserto)
+    ruim2, conserto2 = _sha(repo, "HEAD~1"), _sha(repo, "HEAD")
+    assert mod.prefixo_herdado([ruim2], str(repo)) == []  # sem o conserto
+    herdados = mod.prefixo_herdado([ruim2, conserto2], str(repo))
+    assert [sha for sha, _d in herdados] == [ruim2, conserto2]
+    assert herdados[0][1]["requer"] == conserto2  # aponta para o sha novo
+    mod.registrar_herdados(herdados)
+    assert mod.aprovado_para(ruim2, conserto2)
+    assert not mod.esta_aprovado(ruim2) and mod.esta_aprovado(conserto2)
 
 
 def test_aprovacao_original_removida_nao_herda(repo: Path) -> None:

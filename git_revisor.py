@@ -1086,8 +1086,8 @@ def marcar_aprovado(sha: str, revisor: str, requer: str | None = None,
         dados["herdado_de"] = herdado_de
     (pasta / sha).write_text(json.dumps(dados, ensure_ascii=False) + "\n",
                              encoding="utf-8")
-    if not requer and not herdado_de:
-        gravar_aprovacao_patch(sha, revisor, familia)
+    if not herdado_de:
+        gravar_aprovacao_patch(sha, revisor, familia, condicional=bool(requer))
 
 
 # ------------------------------------------- aprovação por conteúdo (patch)
@@ -1147,9 +1147,13 @@ def impressao_commit(sha: str) -> tuple[str, str] | None:
     return impressao, patch_id
 
 
-def gravar_aprovacao_patch(sha: str, revisor: str,
-                           familia: str | None) -> None:
+def gravar_aprovacao_patch(sha: str, revisor: str, familia: str | None,
+                           condicional: bool = False) -> None:
     """Registra a impressão do commit aprovado (1 linha JSON, atômico).
+
+    Aprovação condicional (`requer`) também grava, para o lote consertado
+    pelo revisor não voltar à IA após rebase limpo; ela nunca troca uma
+    impressão já gravada (a incondicional prevalece).
 
     Como no cache de árvore, não grava aprovação sem família conhecida ou
     do próprio modelo (glm/muse): o revisor independente precisa ser
@@ -1167,6 +1171,8 @@ def gravar_aprovacao_patch(sha: str, revisor: str,
         impressao, patch_id = dados_patch
         pasta = base_dir() / "aprovados-patch"
         pasta.mkdir(parents=True, exist_ok=True)
+        if condicional and (pasta / impressao).exists():
+            return
         dados = {"quando": agora_iso(), "sha": sha, "patch_id": patch_id,
                  "revisor": revisor[:200],
                  "familia": ",".join(sorted(familias))}
@@ -1182,7 +1188,10 @@ def aprovacao_herdavel(sha: str) -> dict | None:
     """Aprovação de outro sha com o mesmo conteúdo deste commit, se houver.
 
     Só vale enquanto o commit originalmente aprovado mantiver o marcador
-    incondicional (aprovação revogada ou expirada na faxina não é herdada).
+    (aprovação revogada ou expirada na faxina não é herdada). Se o
+    marcador da origem é condicional, o `requer` dele vem no resultado e
+    quem herda confere se o conserto exigido está no push
+    (`prefixo_herdado`).
     """
     dados_patch = impressao_commit(sha)
     if dados_patch is None:
@@ -1192,11 +1201,13 @@ def aprovacao_herdavel(sha: str) -> dict | None:
     if dados is None:
         return None
     origem = dados.get("sha")
-    if (not isinstance(origem, str) or origem == sha
+    marcador = _marcador_aprovado(origem) if isinstance(origem, str) else None
+    if (marcador is None or origem == sha
             or not isinstance(dados.get("familia"), str)
-            or not dados["familia"] or not esta_aprovado(origem)):
+            or not dados["familia"]):
         return None
-    return {**dados, "impressao": impressao, "patch_id": patch_id}
+    return {**dados, "impressao": impressao, "patch_id": patch_id,
+            "requer": marcador.get("requer")}
 
 
 def prefixo_herdado(novos: list[str],
@@ -1205,6 +1216,8 @@ def prefixo_herdado(novos: list[str],
 
     Para no primeiro commit sem aprovação herdável: daí em diante o lote
     vai para a revisão normal (o diff do revisor é pai-do-primeiro..ponta).
+    Herança condicional só vale se o conserto exigido (ou o commit que
+    herda dele) está neste push; o `requer` passa a apontar para o sha novo.
     """
     herdados: list[tuple[str, dict]] = []
     try:
@@ -1215,6 +1228,13 @@ def prefixo_herdado(novos: list[str],
             if dados is None:
                 break
             herdados.append((sha, dados))
+        novo_de = {d["sha"]: s for s, d in herdados}
+        for indice, (_sha, dados) in enumerate(herdados):
+            requer = dados.get("requer")
+            if requer and requer not in novo_de and requer not in novos:
+                return herdados[:indice]
+            if requer:
+                dados["requer"] = novo_de.get(requer, requer)
     except (OSError, RuntimeError) as exc:
         log(f"aprovação por patch não consultada: {exc}")
         return []
@@ -1227,8 +1247,8 @@ def registrar_herdados(herdados: list[tuple[str, dict]]) -> None:
         origem = dados["sha"]
         resumo = (f"aprovação reaproveitada de {sha7(origem)} "
                   f"(mesmo patch após rebase): {dados.get('revisor', '')}")
-        marcar_aprovado(sha, resumo, familia=dados["familia"],
-                        herdado_de=origem)
+        marcar_aprovado(sha, resumo, requer=dados.get("requer"),
+                        familia=dados["familia"], herdado_de=origem)
         salvar_relatorio(sha, (
             "APROVADO (aprovação reaproveitada, sem nova chamada à IA)\n\n"
             f"- commit deste push: {sha}\n"
@@ -3288,8 +3308,14 @@ def _apagar_falha_ancestral(sha: str, topo: str) -> None:
 
 def rodar_checks(sha: str, topo: str, base: str | None = None,
                  forcar_completo: bool = False,
-                 abortar: Callable[[], bool] | None = None) -> tuple[bool, str]:
+                 abortar: Callable[[], bool] | None = None,
+                 so_herdados: bool = False) -> tuple[bool, str]:
     """Roda os checks num worktree temporário de `sha`.
+
+    `so_herdados` (push em que todo commit herdou aprovação por patch: o
+    conteúdo já passou pelo completo antes do rebase): arquivo de
+    build/config não força o completo de novo; vale a seleção, e a suíte
+    completa da árvore nova roda em fundo.
 
     A origem é a primeira não vazia: checks manuais de `revisor.check`
     ou, com `revisor.autoCheck` ligado (padrão), os detectados por
@@ -3353,6 +3379,10 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
             log(f"suíte falhou em outra linha "
                 f"({sha7(sha_falha)}); ignorando")
     if selecionado and not falha_suite:
+        if so_herdados:
+            log("check final: push só com aprovação reaproveitada; "
+                "selecionado, completo em fundo")
+            return _rodar_checks_selecionados(sha, topo, arquivos)
         if any(_forca_completo(a) for a in arquivos):
             log("check final: arquivo de build/config alterado; "
                 "rodando completo")
@@ -4621,7 +4651,8 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
                 log(f"qa: não disparado: {exc}")
             return 0
     if veredito == "APROVADO" and ia_primeiro:
-        ok_check, relatorio_check = rodar_checks(local_sha, topo, base=base)
+        ok_check, relatorio_check = rodar_checks(
+            local_sha, topo, base=base, so_herdados=not novos_ia)
         if not ok_check:
             if check_ocupado(relatorio_check):
                 return _bloquear_ocupado(relatorio_check)
