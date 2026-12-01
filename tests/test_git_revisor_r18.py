@@ -304,3 +304,55 @@ def test_intervalo_herdado_com_check_falho_bloqueia(
                         lambda *args, **kw: 1)
     assert mod.revisar_intervalo([rebaseado], rebaseado, str(repo), []) != 0
     assert not mod.esta_aprovado(rebaseado)
+
+
+def _cenario_condicional_rebaseado(repo: Path) -> tuple[str, str]:
+    """R (requer F) e F aprovados; rebase devolve (R', F') sobre base nova."""
+    base = _commit(repo, {"a.txt": "base\n"}, "base A")
+    ruim = _commit(repo, {"r.txt": "ruim\n"}, "feat: r")
+    conserto = _commit(repo, {"f.txt": "conserto\n"}, "fix: ajustes de r")
+    mod.marcar_aprovado(conserto, "ok", familia="codex")
+    mod.marcar_aprovado(ruim, "ok", familia="codex", requer=conserto)
+    _git(repo, "reset", "-q", "--hard", base)
+    _commit(repo, {"z.txt": "conteudo z\n"}, "feat: z")
+    _git(repo, "cherry-pick", ruim, conserto)
+    return _sha(repo, "HEAD~1"), _sha(repo, "HEAD")
+
+
+def test_condicional_herda_com_conserto_ja_aprovado(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Conserto equivalente já aprovado sai de `novos`, mas R' ainda herda."""
+    ruim2, conserto2 = _cenario_condicional_rebaseado(repo)
+    # F' já aprovado via herança registrada: pendentes() o filtra do lote.
+    herdados_conserto = mod.prefixo_herdado([conserto2], str(repo))
+    assert [sha for sha, _d in herdados_conserto] == [conserto2]
+    mod.registrar_herdados(herdados_conserto)
+    assert mod.pendentes([ruim2, conserto2], conserto2) == [ruim2]
+    # Sem considerar os já aprovados, a herança condicional é recusada.
+    assert mod.prefixo_herdado([ruim2], str(repo)) == []
+    herdados = mod.prefixo_herdado([ruim2], str(repo), [conserto2])
+    assert [sha for sha, _d in herdados] == [ruim2]
+    assert herdados[0][1]["requer"] == conserto2
+    _mocks_intervalo(monkeypatch, ia=_proibido("revisar_diff"))
+    assert mod.revisar_intervalo([ruim2], conserto2, str(repo),
+                                 [conserto2]) == 0
+    assert mod.aprovado_para(ruim2, conserto2)
+
+
+def test_intervalo_check_primeiro_herdado_passa_so_herdados(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`check-primeiro` com push só herdado repassa `so_herdados` ao check."""
+    _base, original, _z, rebaseado = _cenario_rebase(repo)
+    mod.marcar_aprovado(original, "ok", familia="codex")
+    _git(repo, "config", "revisor.ordem", "check-primeiro")
+    _mocks_intervalo(monkeypatch, ia=_proibido("revisar_diff"))
+    chamadas: list[dict] = []
+
+    def _checks(*_args: object, **kwargs: object) -> tuple[bool, str]:
+        chamadas.append(dict(kwargs))
+        return (True, "")
+
+    monkeypatch.setattr(mod, "rodar_checks", _checks)
+    assert mod.revisar_intervalo([rebaseado], rebaseado, str(repo), []) == 0
+    assert chamadas and chamadas[0].get("so_herdados") is True
+    assert mod.esta_aprovado(rebaseado)

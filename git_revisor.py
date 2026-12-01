@@ -1211,13 +1211,18 @@ def aprovacao_herdavel(sha: str) -> dict | None:
 
 
 def prefixo_herdado(novos: list[str],
-                    topo: str | None = None) -> list[tuple[str, dict]]:
+                    topo: str | None = None,
+                    ja_aprovados: list[str] | None = None) -> list[tuple[str, dict]]:
     """Commits iniciais do lote pendente que herdam aprovação por conteúdo.
 
     Para no primeiro commit sem aprovação herdável: daí em diante o lote
     vai para a revisão normal (o diff do revisor é pai-do-primeiro..ponta).
     Herança condicional só vale se o conserto exigido (ou o commit que
     herda dele) está neste push; o `requer` passa a apontar para o sha novo.
+    O conserto pode estar entre os `ja_aprovados` do push (fora de `novos`
+    porque `pendentes` já o filtrou): vale o sha dele, a origem da qual ele
+    herdou (`herdado_de`/aprovação herdável) ou um commit de mesmo conteúdo
+    (mesma impressão) que o exigido.
     """
     herdados: list[tuple[str, dict]] = []
     try:
@@ -1229,10 +1234,29 @@ def prefixo_herdado(novos: list[str],
                 break
             herdados.append((sha, dados))
         novo_de = {d["sha"]: s for s, d in herdados}
+        aprovados = list(ja_aprovados or [])
+        for sha in aprovados:
+            novo_de.setdefault(sha, sha)
+            herdavel = aprovacao_herdavel(sha)
+            if herdavel is not None:
+                novo_de.setdefault(herdavel["sha"], sha)
+            marcador = _marcador_aprovado(sha)
+            if marcador is not None and marcador.get("herdado_de"):
+                novo_de.setdefault(marcador["herdado_de"], sha)
         for indice, (_sha, dados) in enumerate(herdados):
             requer = dados.get("requer")
             if requer and requer not in novo_de and requer not in novos:
-                return herdados[:indice]
+                # conserto equivalente já aprovado fora de `novos`: mesmo
+                # conteúdo (impressão) de um dos `ja_aprovados`.
+                impressao_requer = impressao_commit(requer)
+                equivalente = next(
+                    (s for s in aprovados
+                     if impressao_requer is not None
+                     and (imp := impressao_commit(s)) is not None
+                     and imp[0] == impressao_requer[0]), None)
+                if equivalente is None:
+                    return herdados[:indice]
+                novo_de[requer] = equivalente
             if requer:
                 dados["requer"] = novo_de.get(requer, requer)
     except (OSError, RuntimeError) as exc:
@@ -4466,7 +4490,7 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
         return caminho_correcao_push(novos, local_sha,
                                      relatorio_para_retomada(local_sha),
                                      topo, remote, remote_ref, local_ref)
-    herdados = prefixo_herdado(novos, topo)
+    herdados = prefixo_herdado(novos, topo, ja_aprovados)
     novos_ia = novos[len(herdados):]
     contexto_ia = [*(ja_aprovados or []), *(s for s, _ in herdados)]
 
@@ -4540,7 +4564,8 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
         if not ok_rapido:
             return _bloquear_check(relatorio_rapido)
     else:
-        ok_check, relatorio_check = rodar_checks(local_sha, topo, base=base)
+        ok_check, relatorio_check = rodar_checks(
+            local_sha, topo, base=base, so_herdados=not novos_ia)
         if not ok_check:
             if check_ocupado(relatorio_check):
                 return _bloquear_ocupado(relatorio_check)
