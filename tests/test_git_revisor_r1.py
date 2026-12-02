@@ -243,6 +243,37 @@ def test_pushes_internos_env_e_tempo(
     assert pedidos[0]["env_extra"]["REVISOR_SEM_CORRECAO"] == "1"
 
 
+def _destacado_com_correcao(
+        repo: Path, tmp_path: Path) -> tuple[Path, str, str, str]:
+    """Remoto com a base enviada e correção aprovada guardada do commit ruim."""
+    remoto = tmp_path / "remoto.git"
+    _git(tmp_path, "init", "-q", "--bare", str(remoto))
+    _git(repo, "remote", "add", "origin", str(remoto))
+    base = _commit(repo, {"a.txt": "1\n"}, "feat: a")
+    _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+    ruim = _commit(repo, {"a.txt": "2\n"}, "feat: b")
+    novo = _commit(repo, {"a.txt": "3\n"}, "fix: ajuste")
+    _git(repo, "checkout", "-q", "--detach", ruim)
+    mod.guardar_tentativa(ruim, novo, str(repo))
+    mod.marcar_aprovado(novo, "ok")
+    return remoto, base, ruim, novo
+
+
+def _espiar_pushes(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Registra cada `git push` via mod.git, delegando os demais ao git real."""
+    real_git = mod.git
+    pushes: list[list[str]] = []
+
+    def _falso(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        """Delega ao git real e apenas registra os argumentos de push."""
+        if args[0] == "push":
+            pushes.append(list(args))
+        return real_git(args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(mod, "git", _falso)
+    return pushes
+
+
 @pytest.mark.parametrize("aprovada", [True, False])
 def test_head_destacado_envia_correcao_aprovada(
         repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -277,3 +308,53 @@ def test_head_destacado_envia_correcao_aprovada(
     else:
         assert head == ruim and no_remoto != ruim
         assert mod.retomar_tentativa(ruim, str(repo))
+
+
+def test_head_destacado_head_diferente_bloqueia_sem_push(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """HEAD destacado fora do sha enviado: bloqueia e preserva tudo, sem push."""
+    remoto, base, ruim, novo = _destacado_com_correcao(repo, tmp_path)
+    _git(repo, "checkout", "-q", "--detach", base)
+    assert mod._aplicar_em_destacado(ruim, str(repo)) is None
+
+    def _fluxo_ok(_sha: str, _rel: str, _topo: str,
+                  lote: list[str] | None = None) -> int:
+        """Correção já guardada e aprovada: o fluxo não aplica nada."""
+        return 0
+
+    monkeypatch.setattr(mod, "fluxo_correcao", _fluxo_ok)
+    pushes = _espiar_pushes(monkeypatch)
+    rc = mod.corrigir_no_push([ruim], ruim, "rel", str(repo),
+                              remote="origin", remote_ref="refs/heads/main")
+    assert rc == 1
+    assert pushes == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == base
+    assert (repo / "a.txt").read_text(encoding="utf-8") == "1\n"
+    assert mod.retomar_tentativa(ruim, str(repo)) == novo
+    assert _git(remoto, "rev-parse",
+                "refs/heads/main").stdout.strip() == base
+
+
+def test_head_destacado_conflito_local_bloqueia_sem_push(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mudança local conflitante: bloqueia e preserva arquivo e ref, sem push."""
+    remoto, base, ruim, novo = _destacado_com_correcao(repo, tmp_path)
+    (repo / "a.txt").write_text("local\n", encoding="utf-8")
+    assert mod._aplicar_em_destacado(ruim, str(repo)) is None
+
+    def _fluxo_ok(_sha: str, _rel: str, _topo: str,
+                  lote: list[str] | None = None) -> int:
+        """Correção já guardada e aprovada: o fluxo não aplica nada."""
+        return 0
+
+    monkeypatch.setattr(mod, "fluxo_correcao", _fluxo_ok)
+    pushes = _espiar_pushes(monkeypatch)
+    rc = mod.corrigir_no_push([ruim], ruim, "rel", str(repo),
+                              remote="origin", remote_ref="refs/heads/main")
+    assert rc == 1
+    assert pushes == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == ruim
+    assert (repo / "a.txt").read_text(encoding="utf-8") == "local\n"
+    assert mod.retomar_tentativa(ruim, str(repo)) == novo
+    assert _git(remoto, "rev-parse",
+                "refs/heads/main").stdout.strip() == base
