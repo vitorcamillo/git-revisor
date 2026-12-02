@@ -4465,7 +4465,8 @@ def caminho_correcao_push(novos: list[str], local_sha: str, relatorio: str,
     if (remote is None or remote_ref is None or ref_ok is None
             or not correcao_push_fundo()
             or os.environ.get("REVISOR_TRAVA_SEGURA") == "1"):
-        return corrigir_no_push(novos, local_sha, relatorio, topo)
+        return corrigir_no_push(novos, local_sha, relatorio, topo,
+                                remote=remote, remote_ref=remote_ref)
     return disparar_correcao_push(novos, local_sha, remote, remote_ref, topo,
                                  ref_ok)
 
@@ -4718,7 +4719,28 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
     return 1
 
 
-def corrigir_no_push(novos: list[str], local_sha: str, relatorio: str, topo: str) -> int:
+def _aplicar_em_destacado(local_sha: str, topo: str) -> str | None:
+    """HEAD destacado: avança o HEAD até a correção aprovada guardada.
+
+    Só no pre-push (nunca no meio de rebase): exige HEAD sem branch ainda em
+    local_sha e correção já aprovada; o git recusa o avanço se fosse
+    sobrescrever mudança local. Devolve a ponta nova ou None.
+    """
+    if git(["symbolic-ref", "-q", "HEAD"], cwd=topo).stdout.strip():
+        return None
+    novo = retomar_tentativa(local_sha, topo)
+    if (not novo or not esta_aprovado(novo)
+            or git_out(["rev-parse", "HEAD"], cwd=topo) != local_sha
+            or git(["merge", "--ff-only", "--no-overwrite-ignore", novo],
+                   cwd=topo).returncode != 0):
+        return None
+    apagar_tentativa(local_sha, topo)
+    return novo
+
+
+def corrigir_no_push(novos: list[str], local_sha: str, relatorio: str, topo: str,
+                     remote: str | None = None,
+                     remote_ref: str | None = None) -> int:
     """Corrige o lote reprovado durante o push e envia a correção no lugar dele.
 
     O push original leva o sha antigo, então, se a correção entrou na branch
@@ -4731,15 +4753,23 @@ def corrigir_no_push(novos: list[str], local_sha: str, relatorio: str, topo: str
         print("push bloqueado: correção automática não foi aplicada; "
               "veja git revisor status")
         return 1
+    destino: list[str] = []
     if git_out(["rev-parse", "HEAD"], cwd=topo) == antes:
-        curto = sha7(local_sha)[:7] if len(local_sha) >= 7 else sha7(local_sha)
-        print("push bloqueado: correção guardada "
-              f"(refs/revisor/tentativa/{curto}…) e será aplicada no próximo "
-              "git push; nada foi perdido")
-        return 1
+        novo = (_aplicar_em_destacado(local_sha, topo)
+                if remote and remote_ref else None)
+        if not novo:
+            curto = sha7(local_sha)[:7] if len(local_sha) >= 7 else sha7(local_sha)
+            print("push bloqueado: correção guardada "
+                  f"(refs/revisor/tentativa/{curto}…) e será aplicada no próximo "
+                  "git push; nada foi perdido")
+            return 1
+        # sem branch não há upstream: envia a correção ao destino do push
+        destino = [str(remote), f"{novo}:{remote_ref}"]
+        log(f"HEAD destacado: correção {sha7(novo)} aplicada; enviando "
+            f"para {remote} {remote_ref}")
     # o pre-push filho não pode repegar o lock que este processo já segura
     try:
-        p = git(["push"], cwd=topo,
+        p = git(["push", *destino], cwd=topo,
                 timeout=tempo_limite("REVISOR_TEMPO_PUSH_INTERNO",
                                      TEMPO_PUSH_INTERNO),
                 env_extra={"REVISOR_TRAVA_SEGURA": "1",

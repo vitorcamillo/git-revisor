@@ -127,7 +127,7 @@ def test_caminho_correcao_push_head_destacado(
     caminho_em_frente: list[tuple] = []
 
     def _corrigir_falso(novos: list[str], local_sha: str, relatorio: str,
-                        topo: str) -> int:
+                        topo: str, **_destino: object) -> int:
         """Registra a chamada do caminho em frente."""
         caminho_em_frente.append((tuple(novos), local_sha, relatorio, topo))
         return 1
@@ -241,3 +241,39 @@ def test_pushes_internos_env_e_tempo(
     assert pedidos[0]["args"][0] == "push"
     assert pedidos[0]["timeout"] == mod.TEMPO_PUSH_INTERNO
     assert pedidos[0]["env_extra"]["REVISOR_SEM_CORRECAO"] == "1"
+
+
+@pytest.mark.parametrize("aprovada", [True, False])
+def test_head_destacado_envia_correcao_aprovada(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        aprovada: bool) -> None:
+    """Sem branch: correção aprovada avança o HEAD e vai ao destino do push."""
+    remoto = tmp_path / "remoto.git"
+    _git(tmp_path, "init", "-q", "--bare", str(remoto))
+    _git(repo, "remote", "add", "origin", str(remoto))
+    _commit(repo, {"a.txt": "1\n"}, "feat: a")
+    _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+    ruim = _commit(repo, {"a.txt": "2\n"}, "feat: b")
+    _git(repo, "checkout", "-q", "--detach")
+
+    def _fluxo(sha: str, _rel: str, topo: str, lote: list[str]) -> int:
+        """Simula a correção guardada na ref oculta (HEAD sem branch)."""
+        novo = _commit(repo, {"a.txt": "3\n"}, "fix: ajuste")
+        _git(repo, "checkout", "-q", "--detach", sha)
+        mod.guardar_tentativa(sha, novo, topo)
+        if aprovada:
+            mod.marcar_aprovado(novo, "ok")
+        return 0
+
+    monkeypatch.setattr(mod, "fluxo_correcao", _fluxo)
+    rc = mod.corrigir_no_push([ruim], ruim, "rel", str(repo),
+                              remote="origin", remote_ref="refs/heads/main")
+    assert rc == 1
+    head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    no_remoto = _git(remoto, "rev-parse", "refs/heads/main").stdout.strip()
+    if aprovada:
+        assert head != ruim and no_remoto == head
+        assert mod.retomar_tentativa(ruim, str(repo)) is None
+    else:
+        assert head == ruim and no_remoto != ruim
+        assert mod.retomar_tentativa(ruim, str(repo))
