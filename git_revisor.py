@@ -3136,7 +3136,7 @@ def suite_completa_em_cache(sha: str, topo: str, base: str) -> bool:
     """
     if not cache_checks_ativo(topo):
         return False
-    p = git(["diff", "--name-only", base, sha], cwd=topo)
+    p = git(["diff", "--name-only", "--no-renames", base, sha], cwd=topo)
     if p.returncode != 0:
         return False
     arquivos = [l.strip() for l in p.stdout.splitlines() if l.strip()]
@@ -3173,7 +3173,7 @@ def _so_sem_check(base: str, ponta: str, topo: str) -> bool:
     padroes = cfg_todos("semCheck")
     if not padroes or not base or not ponta:
         return False
-    p = git(["diff", "--name-only", base, ponta], cwd=topo)
+    p = git(["diff", "--name-only", "--no-renames", base, ponta], cwd=topo)
     arquivos = [l.strip() for l in p.stdout.splitlines() if l.strip()]
     return (p.returncode == 0 and bool(arquivos)
             and all(any(casa_glob(a, padrao) for padrao in padroes)
@@ -3425,15 +3425,12 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
     """
     if base is None:
         base = pai1_ou_vazio(sha)
-    p_diff = git(["diff", "--name-only", base, sha], cwd=topo)
+    p_diff = git(["diff", "--name-only", "--no-renames", base, sha], cwd=topo)
     if p_diff.returncode != 0:
         raise RuntimeError(f"git diff --name-only {base} {sha}: "
                            f"{p_diff.stderr.strip()[:300]}")
     arquivos = [linha.strip() for linha in p_diff.stdout.splitlines()
                 if linha.strip()]
-    if not forcar_completo and _so_sem_check(base, sha, topo):
-        log("check: diff só com arquivos de revisor.semCheck; nada a rodar")
-        return True, ""
     caminho_falha = base_dir() / "suite-falhou.json"
     selecionado = check_final_selecionado(topo) and not forcar_completo
     falha_suite = False
@@ -3458,6 +3455,10 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
         else:
             log(f"suíte falhou em outra linha "
                 f"({sha7(sha_falha)}); ignorando")
+    if (not forcar_completo and not falha_suite
+            and _so_sem_check(base, sha, topo)):
+        log("check: diff só com arquivos de revisor.semCheck; nada a rodar")
+        return True, ""
     if selecionado and not falha_suite:
         if so_herdados:
             log("check final: push só com aprovação reaproveitada; "

@@ -845,3 +845,45 @@ def test_sem_check_push_so_de_docs_nao_roda_check(repo: Path) -> None:
     # suíte completa forçada nunca usa o atalho
     assert mod.rodar_checks(sha2, str(repo), base=sha1,
                             forcar_completo=True)[0] is False
+
+
+def test_sem_check_renomeacao_considera_origem_removida(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Renomear código para docs continua contando a origem fora de semCheck."""
+    _git(repo, "config", "--add", "revisor.semCheck", "docs/**")
+    _git(repo, "config", "revisor.checkFinal", "selecionado")
+    sha1 = _commit(repo, {"src/a.py": "código\n"}, "feat: a")
+    (repo / "src/a.py").unlink()
+    sha2 = _commit(repo, {"docs/a.py": "código\n"}, "docs: move código")
+    vistos: list[list[str]] = []
+    monkeypatch.setattr(mod, "_rodar_checks_selecionados",
+                        lambda _sha, _topo, arquivos: (vistos.append(arquivos)
+                                                        or (True, "")))
+    assert mod.rodar_checks(sha2, str(repo), base=sha1) == (True, "")
+    assert len(vistos) == 1 and set(vistos[0]) == {"src/a.py", "docs/a.py"}
+
+
+def test_sem_check_nao_ignora_falha_ancestral_de_suite(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Falha ancestral exige completo mesmo quando o push só toca semCheck."""
+    _git(repo, "config", "revisor.checkFinal", "selecionado")
+    _git(repo, "config", "--add", "revisor.semCheck", "docs/**")
+    sha = _commit(repo, {"docs/a.md": "mudou\n"}, "docs: a")
+    _escrever_json(mod.base_dir() / "suite-falhou.json",
+                   {"sha": sha, "relatorio": "falhou", "quando": ""})
+    usados = {"sel": 0, "comp": 0}
+
+    def _selecionados(*_a: object, **_k: object) -> tuple[bool, str]:
+        usados["sel"] += 1
+        return True, ""
+
+    def _completos(*_a: object, **_k: object) -> tuple[bool, str]:
+        usados["comp"] += 1
+        return True, ""
+
+    monkeypatch.setattr(mod, "_rodar_checks_selecionados", _selecionados)
+    monkeypatch.setattr(mod, "_rodar_checks_completos", _completos)
+    ok, rel = mod.rodar_checks(sha, str(repo))
+    assert (ok, rel) == (True, "")
+    assert usados == {"sel": 0, "comp": 1}
+    assert not (mod.base_dir() / "suite-falhou.json").exists()
