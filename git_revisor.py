@@ -516,6 +516,11 @@ _MARCADORES_INFRA = (
     "Could not find a valid Docker environment",
     "Cannot connect to the Docker daemon",
 )
+# fork do surefire morto por sinal (137 SIGKILL/OOM, 143 SIGTERM do earlyoom):
+# linha inteira, procurada na saída TODA — o Maven despeja centenas de linhas
+# depois dela e o marcador sai das últimas 80
+_FORK_MORTO_RE = re.compile(
+    r"^\[ERROR\] Process Exit Code: (?:137|143)\s*$", re.MULTILINE)
 
 
 def _falha_infra(returncode: int, saida: str) -> bool:
@@ -524,9 +529,12 @@ def _falha_infra(returncode: int, saida: str) -> bool:
     Códigos 75 (indisponível), 137 (SIGKILL/OOM), 143 (SIGTERM) ou
     negativo (morto por sinal), ou saída com marcador inequívoco de JVM
     morta, Docker indisponível ou `Killed` como linha inteira (últimas ~80
-    linhas).
+    linhas). O fork do surefire morto por sinal (`_FORK_MORTO_RE`) vale em
+    qualquer ponto da saída.
     """
     if returncode in (75, 137, 143) or returncode < 0:
+        return True
+    if _FORK_MORTO_RE.search(saida or ""):
         return True
     linhas = (saida or "").splitlines()[-80:]
     if any(linha.strip() == "Killed" for linha in linhas):

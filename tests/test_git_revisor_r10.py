@@ -86,6 +86,28 @@ def test_falha_infra_forked_vm_e_killed() -> None:
     assert mod._falha_infra(1, "java.lang.OutOfMemoryError: Java heap") is False
 
 
+def test_falha_infra_fork_morto_por_sinal_longe_do_fim() -> None:
+    """Fork do surefire morto por sinal (137/143) é infra em qualquer ponto.
+
+    O earlyoom mata o fork no meio da suíte e o Maven ainda despeja
+    centenas de linhas depois: o marcador fica fora das últimas 80.
+    """
+    cauda = "\n".join(f"\tat pacote.Classe.metodo(Classe.java:{i})"
+                      for i in range(300))
+    for codigo in (137, 143):
+        saida = (f"[ERROR] Tests run: 12426, Failures: 1\n"
+                 f"[ERROR] Process Exit Code: {codigo}\n{cauda}\n")
+        assert mod._falha_infra(1, saida) is True
+    # saída comum do fork e menção no meio de outra linha não são infra
+    assert mod._falha_infra(
+        1, f"[ERROR] Process Exit Code: 1\n{cauda}\n") is False
+    assert mod._falha_infra(
+        1, f"assert 'x [ERROR] Process Exit Code: 143' in y\n{cauda}\n"
+    ) is False
+    assert mod._falha_infra(
+        1, f"[ERROR] Tests run: 3, Failures: 1\n{cauda}\n") is False
+
+
 def test_falha_infra_docker_indisponivel() -> None:
     """Testcontainers/CLI sem Docker é infra, não reprovação do código."""
     saida = ("[ERROR] Errors:\n[ERROR]   WhatsAppEspelhoMySqlTest.start:34 » "
