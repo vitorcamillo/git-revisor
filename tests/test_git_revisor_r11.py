@@ -763,3 +763,85 @@ def test_linhas_de_status_da_suite(repo: Path) -> None:
     (mod.base_dir() / "suite-falhou.json").unlink()
     assert mod.linhas_suite_fundo() == []
     assert mod.linha_suite_falhou() is None
+
+
+# ------------------------------------------- revisor.semCheck (só documentação)
+def _suite_viva(monkeypatch: pytest.MonkeyPatch, sha: str,
+                killpgs: list[tuple[int, int]], popens: list[list[str]]) -> None:
+    """Registra uma suíte em fundo viva (pid 5001) de `sha`."""
+    real_kill = mod.os.kill
+    monkeypatch.setattr(mod.os, "kill", lambda pid, sig: None
+                        if pid in (5001, 5002) else real_kill(pid, sig))
+    monkeypatch.setattr(mod.os, "killpg",
+                        lambda pid, sig: killpgs.append((pid, sig)))
+    _interceptar_popen_suite(monkeypatch, popens, pid=5002)
+    _escrever_json(mod.base_dir() / "suite-fundo.json",
+                   {"sha": sha, "base": "", "pid": 5001,
+                    "quando": mod.agora_iso()})
+
+
+def test_sem_check_nao_mata_suite_viva_em_push_so_de_docs(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Diff suíte..push só com arquivos de revisor.semCheck: a suíte segue."""
+    _git(repo, "config", "--add", "revisor.semCheck", "docs/**")
+    sha1 = _commit(repo, {"a.py": "1\n"}, "feat: a")
+    sha2 = _commit(repo, {"docs/x.md": "oi\n"}, "docs: x")
+    killpgs: list[tuple[int, int]] = []
+    popens: list[list[str]] = []
+    _suite_viva(monkeypatch, sha1, killpgs, popens)
+    mod.disparar_suite_completa(sha2, sha1, str(repo))
+    assert killpgs == [] and popens == []
+    assert _ler_json(mod.base_dir() / "suite-fundo.json")["sha"] == sha1
+    # código no meio: mata e substitui, como sempre
+    sha3 = _commit(repo, {"docs/y.md": "y\n", "a.py": "2\n"}, "feat: b")
+    mod.disparar_suite_completa(sha3, sha2, str(repo))
+    assert killpgs == [(5001, signal.SIGTERM)] and len(popens) == 1
+
+
+def test_sem_config_sem_check_push_de_docs_substitui_como_antes(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sem revisor.semCheck nada muda: até diff só de .md mata e substitui."""
+    sha1 = _commit(repo, {"a.py": "1\n"}, "feat: a")
+    sha2 = _commit(repo, {"docs/x.md": "oi\n"}, "docs: x")
+    killpgs: list[tuple[int, int]] = []
+    popens: list[list[str]] = []
+    _suite_viva(monkeypatch, sha1, killpgs, popens)
+    mod.disparar_suite_completa(sha2, sha1, str(repo))
+    assert killpgs == [(5001, signal.SIGTERM)] and len(popens) == 1
+
+
+def test_sem_check_apos_suite_verde_nao_dispara_so_docs(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verde em X: push que só difere de X em semCheck não dispara; código dispara."""
+    _git(repo, "config", "revisor.checkFinal", "selecionado")
+    _git(repo, "config", "--add", "revisor.semCheck", "*.md")
+    monkeypatch.setattr(mod, "suite_completa_em_cache", lambda *a: False)
+    disparos: list[str] = []
+    monkeypatch.setattr(mod, "disparar_suite_completa",
+                        lambda sha, base, topo: disparos.append(sha))
+    sha1 = _commit(repo, {"a.py": "1\n"}, "feat: a")
+    sha2 = _commit(repo, {"LEIA.md": "oi\n"}, "docs: x")
+    mod.disparar_suite_fundo_se_preciso([sha2], sha2, str(repo), sha1)
+    assert disparos == [sha2]  # sem verde registrado: dispara
+    disparos.clear()
+    mod._gravar_suite_verde(sha1)
+    mod.disparar_suite_fundo_se_preciso([sha2], sha2, str(repo), sha1)
+    assert disparos == []
+    sha3 = _commit(repo, {"a.py": "2\n"}, "feat: b")
+    mod.disparar_suite_fundo_se_preciso([sha3], sha3, str(repo), sha2)
+    assert disparos == [sha3]
+
+
+def test_sem_check_push_so_de_docs_nao_roda_check(repo: Path) -> None:
+    """rodar_checks: diff só de semCheck passa sem rodar; código roda o check."""
+    _git(repo, "config", "revisor.check", "false")
+    sha1 = _commit(repo, {"a.py": "1\n"}, "feat: a")
+    sha2 = _commit(repo, {"docs/x.md": "oi\n"}, "docs: x")
+    assert mod.rodar_checks(sha2, str(repo), base=sha1)[0] is False
+    _git(repo, "config", "--add", "revisor.semCheck", "docs/**")
+    assert mod.rodar_checks(sha2, str(repo), base=sha1) == (True, "")
+    sha3 = _commit(repo, {"docs/y.md": "y\n", "a.py": "2\n"}, "feat: b")
+    assert mod.rodar_checks(sha3, str(repo), base=sha2)[0] is False
+    # suíte completa forçada nunca usa o atalho
+    assert mod.rodar_checks(sha2, str(repo), base=sha1,
+                            forcar_completo=True)[0] is False

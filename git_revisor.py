@@ -86,6 +86,12 @@ vaga 0 é o lock único de antes e as vagas extras só são usadas com carga
 (`os.getloadavg()[0]` por CPU dentro do limite) e memória
 (`revisor.memMinimaMb`) folgadas.
 
+`revisor.semCheck` (globs, repetível, sem padrão): arquivos que nunca mudam
+o resultado dos checks, como documentação. Push cujo diff só tem esses
+arquivos não roda check, não mata a suíte completa em fundo que já prova
+o mesmo código e não dispara outra se só difere da última suíte verde
+nesses arquivos. Qualquer outro arquivo no diff segue o fluxo normal.
+
 Check final selecionado: `revisor.checkFinal` escolhe entre `completo`
 (padrão) e `selecionado`. Com `selecionado`, o check final (que aprova
 o commit) usa a mesma seleção de testes do check rápido: cada check
@@ -3158,6 +3164,33 @@ def suite_completa_em_cache(sha: str, topo: str, base: str) -> bool:
     return _deteccao_toda_em_cache(arvore, arquivos)
 
 
+def _so_sem_check(base: str, ponta: str, topo: str) -> bool:
+    """True se o diff base..ponta só tem arquivos de `revisor.semCheck`.
+
+    `revisor.semCheck` (globs, sem padrão) lista o que nunca muda o resultado
+    dos checks, como documentação. Sem a config, diff vazio ou erro: False.
+    """
+    padroes = cfg_todos("semCheck")
+    if not padroes or not base or not ponta:
+        return False
+    p = git(["diff", "--name-only", base, ponta], cwd=topo)
+    arquivos = [l.strip() for l in p.stdout.splitlines() if l.strip()]
+    return (p.returncode == 0 and bool(arquivos)
+            and all(any(casa_glob(a, padrao) for padrao in padroes)
+                    for a in arquivos))
+
+
+def _gravar_suite_verde(sha: str) -> None:
+    """Registra o último sha com a suíte completa verde (`suite-verde.json`)."""
+    try:
+        base_dir().mkdir(parents=True, exist_ok=True)
+        (base_dir() / "suite-verde.json").write_text(
+            json.dumps({"sha": sha, "quando": agora_iso()}) + "\n",
+            encoding="utf-8")
+    except OSError:
+        pass
+
+
 # variável que o pai passa ao filho `suite-completa` com o token do seu registro
 TOKEN_SUITE_FUNDO_ENV = "REVISOR_SUITE_FUNDO_TOKEN"
 
@@ -3184,6 +3217,13 @@ def disparar_suite_completa(local_sha: str, base: str, topo: str) -> None:
             else:
                 if dados_ant.get("sha") == local_sha:
                     return  # mesma árvore já rodando
+                if _so_sem_check(str(dados_ant.get("sha") or ""), local_sha,
+                                 topo):
+                    # só mudou o que não afeta os checks: a suíte viva já
+                    # prova este código; matá-la deixaria tudo sem prova
+                    log(f"suíte em fundo mantida: {sha7(local_sha)} só "
+                        "difere em arquivos de revisor.semCheck")
+                    return
                 try:
                     os.killpg(pid_ant, signal.SIGTERM)
                 except (ProcessLookupError, OSError):
@@ -3240,6 +3280,11 @@ def disparar_suite_fundo_se_preciso(novos: list[str], local_sha: str,
     if not novos or not check_final_selecionado(topo):
         return
     if suite_completa_em_cache(local_sha, topo, base):
+        return
+    verde = (_ler_json(base_dir() / "suite-verde.json") or {}).get("sha")
+    if isinstance(verde, str) and _so_sem_check(verde, local_sha, topo):
+        log(f"suíte em fundo dispensada: {sha7(local_sha)} só difere da "
+            f"verde {sha7(verde)} em arquivos de revisor.semCheck")
         return
     disparar_suite_completa(local_sha, base, topo)
 
@@ -3386,6 +3431,9 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
                            f"{p_diff.stderr.strip()[:300]}")
     arquivos = [linha.strip() for linha in p_diff.stdout.splitlines()
                 if linha.strip()]
+    if not forcar_completo and _so_sem_check(base, sha, topo):
+        log("check: diff só com arquivos de revisor.semCheck; nada a rodar")
+        return True, ""
     caminho_falha = base_dir() / "suite-falhou.json"
     selecionado = check_final_selecionado(topo) and not forcar_completo
     falha_suite = False
@@ -6481,6 +6529,7 @@ def cmd_suite_completa(sha_curto: str) -> int:
                                    abortar=alguem_esperando)
             if ok:
                 log(f"suíte completa verde em {sha7(sha)}")
+                _gravar_suite_verde(sha)
                 _apagar_falha_ancestral(sha, topo)
                 return 0
             if check_sem_ferramenta(rel):
