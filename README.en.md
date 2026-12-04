@@ -107,7 +107,7 @@ The external AI commands can be overridden with `REVISOR_CMD_*` environment vari
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `REVISOR_CMD_REVISAR` | `codex-ask` | Reviewer that analyzes the diff. |
-| `REVISOR_CMD_WORKER` | `zcode-worker --model GLM-5.3 --effort max --timeout 1500` | First worker in the fix chain. |
+| `REVISOR_CMD_WORKER` | `zcode-worker --model GLM-5.4 --effort max --timeout 1500` | First worker in the fix chain. |
 | `REVISOR_CMD_WORKER_MUSE` | `muse-ask --model muse-wonder-1.0 --effort max --timeout 1500` | Next worker in the fix chain. |
 | `REVISOR_CMD_GITLEAKS` | `gitleaks` | Secret detector; without it on the `PATH`, pre-push proceeds. |
 | `REVISOR_PULAR` | — | With `1`, sends the push without review. |

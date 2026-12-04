@@ -107,7 +107,7 @@ Os comandos externos de IA podem ser substituídos por variáveis de ambiente `R
 | Variável | Padrão | Efeito |
 | --- | --- | --- |
 | `REVISOR_CMD_REVISAR` | `codex-ask` | Revisor que analisa o diff. |
-| `REVISOR_CMD_WORKER` | `zcode-worker --model GLM-5.3 --effort max --timeout 1500` | Primeiro worker da cadeia de correção. |
+| `REVISOR_CMD_WORKER` | `zcode-worker --model GLM-5.4 --effort max --timeout 1500` | Primeiro worker da cadeia de correção. |
 | `REVISOR_CMD_WORKER_MUSE` | `muse-ask --model muse-wonder-1.0 --effort max --timeout 1500` | Worker seguinte na cadeia de correção. |
 | `REVISOR_CMD_GITLEAKS` | `gitleaks` | Detector de segredos; sem ele no `PATH`, o pre-push segue. |
 | `REVISOR_PULAR` | — | Com `1`, envia o push sem revisão. |

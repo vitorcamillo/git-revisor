@@ -139,6 +139,7 @@ def test_reprovado_nunca_e_gravado(
 
 @pytest.mark.parametrize("rodape,familia", [
     ("--- zcode-worker: modo=review GLM-5.3 ---", "glm"),
+    ("--- zcode-worker: modo=review GLM-5.4 ---", "glm"),
     ("--- muse-ask: modo=review muse-max ---", "muse"),
     ("saída sem rodapé de revisor", "desconhecido"),
 ])

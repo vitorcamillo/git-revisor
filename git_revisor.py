@@ -1553,7 +1553,7 @@ def familia_revisor(saida: str) -> str:
 
 
 # Famílias em que corretor e revisor de fallback são o MESMO modelo
-# (GLM-5.3 max e Muse wonder max aparecem nos dois papéis).
+# (GLM-5.4 max e Muse wonder max aparecem nos dois papéis).
 MESMO_MODELO = ("glm", "muse")
 
 
@@ -5293,9 +5293,9 @@ def _rodar_cadeia(tarefa: str, cwd: str) -> str | None:
     (zcode/muse/codex/claude); senão, da posição do degrau na cadeia.
     """
     degraus = (("REVISOR_CMD_WORKER",
-                # GLM-5.3 max: correção errada custa outra rodada de revisão;
+                # GLM-5.4 max: correção errada custa outra rodada de revisão;
                 # --timeout abaixo do TEMPO_WORKER para o worker fechar sozinho
-                "zcode-worker --model GLM-5.3 --effort max --timeout 1500",
+                "zcode-worker --model GLM-5.4 --effort max --timeout 1500",
                 "edit"),
                # Muse wonder max SEM contributor: o hook roda em qualquer repo
                ("REVISOR_CMD_WORKER_MUSE",
