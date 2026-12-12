@@ -275,15 +275,28 @@ def test_destacado_obsoleto_apaga_ref_presa(
     assert solta.returncode != 0
 
 
-def test_ls_remote_falha_segue_push(
-        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Remoto inexistente (ls-remote falha): segue para o push, rc 0."""
+@pytest.mark.parametrize("falha", ["erro", "timeout"])
+def test_ls_remote_falha_segue_push(repo, remoto, monkeypatch, falha):
     sha = _base_e_sha(repo)
-    pedido = _escrever_pedido(repo, sha, remote="nao-existe")
-    _chamadas, pushes = _gravar_git(monkeypatch)
+    pedido = _escrever_pedido(repo, sha, remote="equipe/origem")
+    _, pushes = _gravar_git(monkeypatch)
+    real = mod.git
+    consultas = []
+
+    def fake_git(args, **kwargs):
+        if args[0] == "ls-remote":
+            consultas.append(args)
+            if falha == "timeout":
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return subprocess.CompletedProcess(args, 1, "", "erro")
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(mod, "git", fake_git)
     _condicoes_livres(monkeypatch)
     assert mod.cmd_retentar_push(sha) == 0
-    assert len(pushes) == 1
+    assert consultas == [["ls-remote", "--", str(remoto), "refs/heads/main"]]
+    assert [p["args"] for p in pushes] == [
+        ["push", "equipe/origem", f"{sha}:refs/heads/main"]]
     assert not pedido.exists()
 
 
@@ -311,18 +324,33 @@ def test_merge_base_incerto_nao_descarta(
     assert not pedido.exists()
 
 
-def test_sha_remoto_timeout_devolve_none(
-        repo: Path, remoto: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Timeout do ls-remote é consulta incerta: sha_remoto devolve None."""
-    real = mod.git
+def test_retentativa_preserva_branch_e_destino(repo, remoto, monkeypatch):
+    sha = _base_e_sha(repo)
+    _git(repo, "config", "branch.main.remote", "outro")
+    _git(repo, "config", "branch.main.merge", "refs/heads/main")
+    pedido = _escrever_pedido(repo, sha, remote="equipe/origem")
+    destino = "refs/heads/publicacao"
+    pedido.write_text(json.dumps({**json.loads(pedido.read_text()), "remote_ref": destino}))
+    _, pushes = _gravar_git(monkeypatch)
+    _condicoes_livres(monkeypatch)
+    assert mod.cmd_retentar_push(sha) == 0
+    for chave, valor in pushes[0]["env_extra"].items():
+        monkeypatch.setenv(chave, valor)
+    refs = mod.refs_do_push_completo(f"{sha} {sha} {destino} {'0' * 40}")
+    assert refs[0][3] == "refs/heads/main"
+    assert mod.resolver_ref_local(refs[0][3], sha, str(repo)) == "refs/heads/main"
 
-    def fake_git(args, cwd=None, timeout=mod.TEMPO_GIT, env_extra=None):
-        if args and args[0] == "ls-remote":
-            raise subprocess.TimeoutExpired(args, timeout)
-        return real(args, cwd=cwd, timeout=timeout, env_extra=env_extra)
+    def corrigir(*args, **kwargs):
+        _commit(repo, {"a.txt": "corrigido"}, "fix: ajuste")
+        return 0
 
-    monkeypatch.setattr(mod, "git", fake_git)
-    assert mod.sha_remoto("origem", "refs/heads/main", str(repo)) is None
+    monkeypatch.setattr(mod, "fluxo_correcao", corrigir)
+    monkeypatch.setattr(mod, "correcao_push_fundo", lambda: False)
+    mod.caminho_correcao_push([sha], sha, "", str(repo), "equipe/origem",
+                             destino, refs[0][3])
+    novo = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert novo != sha
+    assert pushes[1]["args"] == ["push", "equipe/origem", f"{novo}:{destino}"]
 
 
 # --------------------------------------------------------- despacho do hook

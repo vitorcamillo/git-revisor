@@ -4480,7 +4480,14 @@ def refs_do_push_completo(entrada: str) -> list[tuple[str, str, str, str]]:
     for linha in entrada.splitlines():
         partes = linha.split()
         if len(partes) == 4 and not ZEROS.match(partes[1]):
-            refs.append((partes[1], partes[3], partes[2], partes[0]))
+            local, sha, destino, anterior = partes
+            # O push fixa o SHA, mas o hook ainda precisa da branch do pedido.
+            origem = os.environ.get("REVISOR_RETENTATIVA_ORIGEM", "")
+            pedido_sha, _, branch = origem.partition(":")
+            if (os.environ.get("REVISOR_RETENTATIVA") == "1"
+                    and local == sha == pedido_sha and branch.startswith("refs/heads/")):
+                local = branch
+            refs.append((sha, anterior, destino, local))
     return refs
 
 
@@ -5025,7 +5032,8 @@ def corrigir_no_push(novos: list[str], local_sha: str, relatorio: str, topo: str
               "veja git revisor status")
         return 1
     destino: list[str] = []
-    if git_out(["rev-parse", "HEAD"], cwd=topo) == antes:
+    depois = git_out(["rev-parse", "HEAD"], cwd=topo)
+    if depois == antes:
         novo = (_aplicar_em_destacado(local_sha, topo)
                 if remote and remote_ref else None)
         if not novo:
@@ -5038,6 +5046,10 @@ def corrigir_no_push(novos: list[str], local_sha: str, relatorio: str, topo: str
         destino = [str(remote), f"{novo}:{remote_ref}"]
         log(f"HEAD destacado: correção {sha7(novo)} aplicada; enviando "
             f"para {remote} {remote_ref}")
+    elif remote and remote_ref and os.environ.get("REVISOR_RETENTATIVA") == "1":
+        if not depois:
+            return 1
+        destino = [remote, f"{depois}:{remote_ref}"]
     # o pre-push filho não pode repegar o lock que este processo já segura
     try:
         p = git(["push", *destino], cwd=topo,
@@ -6813,6 +6825,7 @@ def cmd_retentar_push(sha_curto: str) -> int:
                     p = git(["push", remote, f"{sha}:{remote_ref}"],
                             cwd=topo, timeout=3 * 3600,
                             env_extra={"REVISOR_RETENTATIVA": "1",
+                                       "REVISOR_RETENTATIVA_ORIGEM": f"{sha}:{local_ref}",
                                        "REVISOR_FILA_DESDE": repr(desde)})
                 except (subprocess.TimeoutExpired, OSError) as exc:
                     notificar("Push ainda bloqueado",
