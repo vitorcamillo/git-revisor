@@ -516,7 +516,7 @@ def espera_checks() -> float:
     push é segurado com `retentar-push`. Em fundo, `TEMPO_ESPERA_CHECK`.
     """
     if os.environ.get("REVISOR_RETENTATIVA") == "1":
-        return max(float(TEMPO_ESPERA_CHECK), retentar_espera_lock_s())
+        return retentar_espera_lock_s()
     if not _PUSH_PRIMEIRO_PLANO:
         return TEMPO_ESPERA_CHECK
     try:
@@ -786,7 +786,8 @@ def carga_ok() -> bool:
 
 @contextmanager
 def trava_vaga_checks(timeout_s: float | None, *,
-                      fila: Path | None = None) -> Iterator[bool]:
+                      fila: Path | None = None,
+                      somente_principal: bool = False) -> Iterator[bool]:
     """Segura uma vaga do lock de checks; devolve True se conseguiu.
 
     A vaga 0 é o lock único de antes e tenta primeiro; as vagas extras só
@@ -796,7 +797,8 @@ def trava_vaga_checks(timeout_s: float | None, *,
     qualquer ficha viva. `timeout_s=None` espera indefinidamente; 0 tenta
     uma vez; >0 espera até o limite, sondando a cada 0.2 s.
     """
-    vagas = arquivos_vagas_checks()
+    vagas = ([arquivo_trava_checks()] if somente_principal
+             else arquivos_vagas_checks())
     abertos: list = []
     ok = False
     dono = None
@@ -1020,10 +1022,16 @@ def entrar_fila_checks(desde: float) -> Path | None:
         pasta = pasta_fila_checks()
         pasta.mkdir(parents=True, exist_ok=True)
         caminho = pasta / str(os.getpid())
-        caminho.write_text(
-            json.dumps({"desde": desde,
-                        "inicio": inicio_processo(os.getpid())}),
-            encoding="utf-8")
+        # Fora da pasta varrida pela fila, no mesmo sistema de arquivos.
+        with tempfile.NamedTemporaryFile(dir=pasta.parent, mode="w",
+                                         encoding="utf-8", delete=False) as tmp:
+            temporario = Path(tmp.name)
+            try:
+                json.dump({"desde": desde, "inicio": inicio_processo(os.getpid())}, tmp)
+                tmp.close()
+                temporario.replace(caminho)
+            finally:
+                _apagar_ficha(temporario)
         return caminho
     except OSError:
         return None
@@ -1061,7 +1069,7 @@ def _ficha_viva(arq: Path) -> tuple[float, int] | None:
         pass  # processo de outro usuário: trate como vivo
     except OSError:
         pass  # incerto: trate como vivo
-    if dados.get("inicio") != inicio_processo(pid):
+    if estado_processo(pid) == "Z" or dados.get("inicio") != inicio_processo(pid):
         _apagar_ficha(arq)
         return None
     return desde, pid
@@ -6654,7 +6662,12 @@ def sha_remoto(remote: str, remote_ref: str, topo: str) -> str | None:
     descarta um pedido de retentativa.
     """
     try:
-        p = git(["ls-remote", "--", remote, remote_ref], cwd=topo, timeout=60)
+        urls = git(["remote", "get-url", "--push", "--all", "--", remote],
+                   cwd=topo, timeout=60)
+        destinos = urls.stdout.splitlines()
+        if urls.returncode or len(destinos) != 1 or not destinos[0]:
+            return None
+        p = git(["ls-remote", "--", destinos[0], remote_ref], cwd=topo, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
         return None
     if p.returncode != 0:
@@ -6779,19 +6792,25 @@ def cmd_retentar_push(sha_curto: str) -> int:
                     paciencia_logada = True
                 # consulta o remoto só na hora de tentar, sem adivinhar rastreio
                 remoto = sha_remoto(remote, remote_ref, topo)
-                if remoto and (remoto == sha
-                               or ancestral(sha, remoto, topo) is True):
+                contido = remoto and (remoto == sha or ancestral(sha, remoto, topo))
+                if contido is True:
                     log(f"retentar-push {sha7(sha)}: já está no remoto; "
                         "sem push")
                     return 0
-                if remoto and ancestral(remoto, sha, topo) is False:
+                if remoto and contido is False and ancestral(remoto, sha, topo) is False:
                     notificar(
                         "Push ficou obsoleto",
                         f"{sha7(sha)}: {remote} {remote_ref} andou e este "
                         "commit não é mais fast-forward; sem retentativa")
                     return 1
+                if not destacado:
+                    atual = git(["rev-parse", "-q", "--verify",
+                                 f"{local_ref}^{{commit}}"], cwd=topo)
+                    if atual.returncode or atual.stdout.strip() != sha:
+                        log("retentar-push: branch andou; o próximo push cobre")
+                        return 0
                 try:
-                    p = git(["push", remote, f"{local_ref}:{remote_ref}"],
+                    p = git(["push", remote, f"{sha}:{remote_ref}"],
                             cwd=topo, timeout=3 * 3600,
                             env_extra={"REVISOR_RETENTATIVA": "1",
                                        "REVISOR_FILA_DESDE": repr(desde)})
@@ -9064,7 +9083,7 @@ def instancia_local_qa(sha: str, topo: str,
     log_arq = None
     leitor: threading.Thread | None = None
     copia: Path | None = None
-    with trava(qa_local_lock_s(), arquivo=arquivo_trava_checks()) as livre:
+    with trava_vaga_checks(qa_local_lock_s(), somente_principal=True) as livre:
         if not livre:
             yield {"ok": False,
                    "motivo": (f"lock de checks ocupado após "

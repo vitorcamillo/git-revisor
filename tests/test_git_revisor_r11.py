@@ -630,7 +630,7 @@ def test_retentar_push_segurado_de_novo_volta_a_esperar(
     pushes = [c for c in chamadas if c and c[0] == "push"]
     assert len(pushes) == 2
     assert pushes[0] == ["push", "origem",
-                         "refs/heads/main:refs/heads/main"]
+                         f"{sha}:refs/heads/main"]
     assert [t for t, _m in avisos].count("Push enviado") == 1
     assert all(t != "Push ainda bloqueado" for t, _m in avisos)
     assert any("segurado de novo" in l for l in logs)

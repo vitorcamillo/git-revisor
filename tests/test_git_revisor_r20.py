@@ -156,6 +156,8 @@ def test_espera_checks_da_retentativa(repo: Path,
     assert mod.espera_checks() == 90 * 60
     _git(repo, "config", "revisor.retentarEsperaLockMin", "120")
     assert mod.espera_checks() == 7200
+    _git(repo, "config", "revisor.retentarEsperaLockMin", "5")
+    assert mod.espera_checks() == 300
     _git(repo, "config", "revisor.retentarEsperaLockMin", "lixo")
     assert mod.espera_checks() == 90 * 60
 
@@ -168,3 +170,46 @@ def test_desde_fila_env_valido_ou_agora(
     for invalido in (str(time.time() + 1000), "-1", "lixo"):
         monkeypatch.setenv("REVISOR_FILA_DESDE", invalido)
         assert abs(mod.desde_fila() - time.time()) < 2
+
+
+def test_zumbi_nao_bloqueia_fila(repo):
+    with subprocess.Popen(["true"]) as filho:
+        os.waitid(os.P_PID, filho.pid, os.WEXITED | os.WNOWAIT)
+        ficha = _ficha(1, filho.pid)
+        assert mod.estado_processo(filho.pid) == "Z"
+        assert mod.primeiro_da_fila(None)
+        assert not ficha.exists()
+
+
+def test_qa_cede_a_ficha_viva(repo, monkeypatch):
+    monkeypatch.setattr(mod, "qa_local_lock_s", lambda: 0)
+    with _Vivo() as vivo:
+        _ficha(1, vivo.proc.pid)
+        with mod.instancia_local_qa("a" * 40, str(repo), {}) as info:
+            assert "lock de checks ocupado" in info["motivo"]
+
+
+def test_publicacao_concorrente(repo, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    escrevendo, continuar = Event(), Event()
+    original = mod.json.dump
+
+    def pausa(*args, **kwargs):
+        escrevendo.set()
+        assert continuar.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mod.json, "dump", pausa)
+    with ThreadPoolExecutor(1) as pool:
+        resultado = pool.submit(mod.entrar_fila_checks, 1)
+        try:
+            assert escrevendo.wait(5)
+            with mod.trava_vaga_checks(0) as livre:
+                assert livre
+        finally:
+            continuar.set()
+        ficha = resultado.result()
+        assert ficha and ficha.exists()
+        assert not mod.primeiro_da_fila(None)

@@ -418,7 +418,7 @@ def test_retentar_push_branch_andou_desiste(
 
 def test_retentar_push_condicoes_ok_envia(
         repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Condições livres: roda git push <remote> <local_ref>:<remote_ref>."""
+    """Condições livres: roda git push <remote> <sha>:<remote_ref>."""
     _commit(repo, {"a.txt": "1\n"}, "feat: a")
     _git(repo, "checkout", "-q", "-b", "main")
     sha = _commit(repo, {"a.txt": "2\n"}, "feat: v1")
@@ -432,7 +432,7 @@ def test_retentar_push_condicoes_ok_envia(
                         lambda titulo, msg: avisos.append((titulo, msg)))
     rc = mod.cmd_retentar_push(sha)
     assert rc == 0
-    assert ["push", "origem", "refs/heads/main:refs/heads/main"] in chamadas
+    assert ["push", "origem", f"{sha}:refs/heads/main"] in chamadas
     assert any(titulo == "Push enviado" for titulo, _msg in avisos)
     assert not pedido.exists()
 

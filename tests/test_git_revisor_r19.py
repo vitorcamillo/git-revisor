@@ -149,7 +149,7 @@ def test_paciencia_esgotada_empurra_com_lock_ocupado(
     assert rc == 0
     assert len(pushes) == 1
     assert pushes[0]["args"] == ["push", "origem",
-                                 "refs/heads/main:refs/heads/main"]
+                                 f"{sha}:refs/heads/main"]
     assert not pedido.exists()
 
 
@@ -312,7 +312,7 @@ def test_merge_base_incerto_nao_descarta(
 
 
 def test_sha_remoto_timeout_devolve_none(
-        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        repo: Path, remoto: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Timeout do ls-remote é consulta incerta: sha_remoto devolve None."""
     real = mod.git
 
@@ -340,3 +340,50 @@ def test_hook_retentativa_nao_e_primeiro_plano(
     assert mod.push_em_primeiro_plano() is False
     monkeypatch.setattr(mod, "_PUSH_PRIMEIRO_PLANO", False)
     assert mod.espera_checks() == mod.TEMPO_ESPERA_CHECK
+
+
+@pytest.mark.parametrize("divergente", [False, True])
+def test_destino_de_push_aceita_fast_forward(repo, remoto, monkeypatch, divergente):
+    sha = _base_e_sha(repo)
+    fetch = sha
+    if divergente:
+        _git(repo, "checkout", "-qb", "outra", "HEAD~1")
+        fetch = _commit(repo, {"a.txt": "3\n"}, "feat: outra")
+        _git(repo, "checkout", "-q", "main")
+    _git(repo, "push", "-q", "equipe/origem", f"{fetch}:refs/heads/main")
+    destino = str(remoto.parent / "destino.git")
+    _git(repo, "init", "-q", "--bare", destino)
+    _git(repo, "remote", "set-url", "--push", "equipe/origem", destino)
+    _git(repo, "push", "-q", "equipe/origem", "HEAD~1:refs/heads/main")
+    _escrever_pedido(repo, sha, remote="equipe/origem")
+    _, pushes = _gravar_git(monkeypatch)
+    _condicoes_livres(monkeypatch)
+    assert mod.sha_remoto("equipe/origem", "refs/heads/main", str(repo)) == _git(
+        repo, "rev-parse", "HEAD~1").stdout.strip()
+    assert mod.cmd_retentar_push(sha) == 0
+    assert len(pushes) == 1
+
+
+def test_ancestralidade_inconclusiva(repo, monkeypatch):
+    sha = _base_e_sha(repo)
+    _escrever_pedido(repo, sha)
+    _, pushes = _gravar_git(monkeypatch)
+    _condicoes_livres(monkeypatch)
+    monkeypatch.setattr(mod, "sha_remoto", lambda *_: "a" * 40)
+    monkeypatch.setattr(mod, "ancestral", lambda a, b, topo: None if a == sha else False)
+    assert mod.cmd_retentar_push(sha) == 0
+    assert len(pushes) == 1
+
+
+def test_branch_avanca_durante_consulta(repo, monkeypatch):
+    sha = _base_e_sha(repo)
+    _escrever_pedido(repo, sha)
+    _, pushes = _gravar_git(monkeypatch)
+    _condicoes_livres(monkeypatch)
+
+    def consulta(*args):
+        _commit(repo, {"a.txt": "3\n"}, "feat: avanço")
+
+    monkeypatch.setattr(mod, "sha_remoto", consulta)
+    assert mod.cmd_retentar_push(sha) == 0
+    assert not pushes
