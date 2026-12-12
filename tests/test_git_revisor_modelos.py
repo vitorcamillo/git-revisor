@@ -61,6 +61,22 @@ def test_modelo_sem_esforco_usa_padrao_da_familia(tmp_path, monkeypatch) -> None
     assert mod.modelos_correcao()["codex"] == ("codex-v2", None)
 
 
+def test_esforco_incompativel_cai_no_padrao_da_familia(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    _escrever_config(tmp_path, {"modelos": {
+        "codex": {"modelo": "codex-v2", "esforco": "max"}}})
+    assert mod.modelos_correcao()["codex"] == PADROES["codex"]
+    assert mod.comando_correcao("codex") == "codex-ask"
+
+
+def test_esforco_minimal_do_codex_cai_no_padrao(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    _escrever_config(tmp_path, {"modelos": {
+        "codex": {"modelo": "codex-v2", "esforco": "minimal"}}})
+    assert mod.modelos_correcao()["codex"] == PADROES["codex"]
+    assert mod.comando_correcao("codex") == "codex-ask"
+
+
 def test_invalidos_sao_ignorados_individualmente(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     logs = []

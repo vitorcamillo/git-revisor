@@ -223,6 +223,12 @@ CORRECAO_MODELOS_PADRAO = {
 }
 _MODELO_CORRECAO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ESFORCOS_CORRECAO = ("minimal", "low", "medium", "high", "xhigh", "max")
+_ESFORCOS_CORRECAO_POR_FAMILIA = {
+    "glm": _ESFORCOS_CORRECAO,
+    "muse": _ESFORCOS_CORRECAO,
+    "codex": ("low", "medium", "high", "xhigh"),
+    "claude": _ESFORCOS_CORRECAO,
+}
 
 
 # ---------------------------------------------------------------- ambiente/git
@@ -5313,11 +5319,12 @@ def _ler_modelos_correcao() -> tuple[dict[str, tuple[str | None, str | None]], s
         padrao_modelo, padrao_esforco = CORRECAO_MODELOS_PADRAO[familia]
         modelo = escolha.get("modelo") if isinstance(escolha, dict) else None
         esforco = escolha.get("esforco") if isinstance(escolha, dict) else None
+        esforcos_validos = _ESFORCOS_CORRECAO_POR_FAMILIA[familia]
         valido = (isinstance(escolha, dict)
                   and isinstance(modelo, str)
                   and _MODELO_CORRECAO_RE.fullmatch(modelo) is not None
                   and (esforco is None or
-                       isinstance(esforco, str) and esforco in _ESFORCOS_CORRECAO))
+                       isinstance(esforco, str) and esforco in esforcos_validos))
         if not valido:
             log(f"ordem.json da correção: modelo de {familia} inválido; usando o padrão")
             continue
