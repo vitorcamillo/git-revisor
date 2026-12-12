@@ -224,10 +224,11 @@ CORRECAO_MODELOS_PADRAO = {
 _MODELO_CORRECAO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ESFORCOS_CORRECAO = ("minimal", "low", "medium", "high", "xhigh", "max")
 _ESFORCOS_CORRECAO_POR_FAMILIA = {
-    "glm": _ESFORCOS_CORRECAO,
+    # O que cada executor aceita: zcode-worker, muse-ask, codex-ask e claude-ask.
+    "glm": ("low", "high", "max"),
     "muse": _ESFORCOS_CORRECAO,
     "codex": ("low", "medium", "high", "xhigh"),
-    "claude": _ESFORCOS_CORRECAO,
+    "claude": ("low", "medium", "high", "xhigh", "max"),
 }
 
 

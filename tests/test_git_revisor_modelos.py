@@ -5,6 +5,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
 _spec = importlib.util.spec_from_file_location(
     "git_revisor", Path(__file__).parent.parent / "git_revisor.py")
 mod = importlib.util.module_from_spec(_spec)
@@ -152,3 +154,19 @@ def test_subcomando_modelos_imprime_json(tmp_path, monkeypatch, capsys) -> None:
         "escolhido": True,
     }
     assert resultado["correcao"]["codex"]["escolhido"] is False
+
+
+@pytest.mark.parametrize("familia,esforco", [
+    ("glm", "minimal"), ("glm", "medium"), ("glm", "xhigh"), ("claude", "minimal"),
+])
+def test_esforco_que_o_executor_recusa_cai_no_padrao(tmp_path, monkeypatch, familia, esforco) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    _escrever_config(tmp_path, {"modelos": {familia: {"modelo": "modelo-x", "esforco": esforco}}})
+    assert mod.modelos_correcao()[familia] == PADROES[familia]
+
+
+@pytest.mark.parametrize("esforco", ["low", "high", "max"])
+def test_glm_aceita_os_esforcos_do_zcode_worker(tmp_path, monkeypatch, esforco) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    _escrever_config(tmp_path, {"modelos": {"glm": {"modelo": "glm-5.4", "esforco": esforco}}})
+    assert mod.modelos_correcao()["glm"] == ("glm-5.4", esforco)
