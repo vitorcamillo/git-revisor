@@ -124,6 +124,7 @@ import hashlib
 import http.client
 import http.server
 import json
+import math
 import os
 import re
 import shlex
@@ -142,6 +143,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -338,9 +340,12 @@ def habilitado() -> bool:
     return cfg("enabled", "true").lower() != "false"
 
 
+_CORRIGINDO_NO_PUSH = ContextVar("corrigindo_no_push", default=False)
+
+
 def autopush_ativo() -> bool:
     """revisor.autopush (padrão false): empurrar sozinho após aprovar/aplicar."""
-    return cfg("autopush", "false").lower() == "true"
+    return not _CORRIGINDO_NO_PUSH.get() and cfg("autopush", "false").lower() == "true"
 
 
 def segundo_plano_ativo() -> bool:
@@ -516,7 +521,7 @@ def espera_checks() -> float:
     push é segurado com `retentar-push`. Em fundo, `TEMPO_ESPERA_CHECK`.
     """
     if os.environ.get("REVISOR_RETENTATIVA") == "1":
-        return retentar_espera_lock_s()
+        return max(TEMPO_ESPERA_CHECK, retentar_espera_lock_s())
     if not _PUSH_PRIMEIRO_PLANO:
         return TEMPO_ESPERA_CHECK
     try:
@@ -634,7 +639,7 @@ def retentar_espera_lock_s() -> float:
         valor = float(cfg("retentarEsperaLockMin", "90"))
     except ValueError:
         valor = 90.0
-    if valor <= 0:
+    if not math.isfinite(valor * 60.0) or valor <= 0:
         valor = 90.0
     return valor * 60.0
 
@@ -827,6 +832,9 @@ def trava_vaga_checks(timeout_s: float | None, *,
                     continue
                 except OSError:
                     continue
+                if not primeiro_da_fila(fila):
+                    fcntl.flock(arq, fcntl.LOCK_UN)
+                    break
                 ok = True
                 dono = arq
                 break
@@ -5027,7 +5035,13 @@ def corrigir_no_push(novos: list[str], local_sha: str, relatorio: str, topo: str
     push fica bloqueado com o motivo.
     """
     antes = git_out(["rev-parse", "HEAD"], cwd=topo)
-    if fluxo_correcao(local_sha, relatorio, topo, lote=novos) != 0:
+    # Só o hook pode enviar, depois de validar origem e destino.
+    token = _CORRIGINDO_NO_PUSH.set(True)
+    try:
+        resultado = fluxo_correcao(local_sha, relatorio, topo, lote=novos)
+    finally:
+        _CORRIGINDO_NO_PUSH.reset(token)
+    if resultado != 0:
         print("push bloqueado: correção automática não foi aplicada; "
               "veja git revisor status")
         return 1
@@ -5053,9 +5067,10 @@ def corrigir_no_push(novos: list[str], local_sha: str, relatorio: str, topo: str
         # branch (mesmo descendente) levaria commits alheios ao destino
         pedido = os.environ.get("REVISOR_RETENTATIVA_ORIGEM", "").partition(":")[2]
         atual = git(["symbolic-ref", "-q", "HEAD"], cwd=topo).stdout.strip()
-        if not pedido.startswith("refs/heads/") or atual != pedido:
+        if (not pedido.startswith("refs/heads/") or atual != pedido
+                or git_out(["rev-parse", "--verify", pedido], cwd=topo) != depois):
             print("push bloqueado: correção aplicada fora da branch da "
-                  f"retentativa ({atual or 'HEAD destacado'} ≠ {pedido or '?'}); "
+                  f"retentativa ou branch alterada ({pedido or '?'}); "
                   "nada enviado")
             return 1
         destino = [remote, f"{depois}:{remote_ref}"]

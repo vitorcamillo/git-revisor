@@ -123,6 +123,24 @@ def test_vaga_espera_ficha_mais_antiga_e_libera_depois(repo: Path) -> None:
             _apagar(antiga)
 
 
+def test_ficha_publicada_entre_consulta_e_flock(repo, monkeypatch):
+    flock = mod.fcntl.flock
+    ficha = None
+
+    def disputar(arq, modo):
+        nonlocal ficha
+        if ficha is None:
+            ficha = mod.entrar_fila_checks(1.0)
+            assert ficha is not None
+        return flock(arq, modo)
+
+    monkeypatch.setattr(mod.fcntl, "flock", disputar)
+    with mod.trava_vaga_checks(0) as livre:
+        assert not livre
+        with mod.trava_vaga_checks(0, fila=ficha) as prioritaria:
+            assert prioritaria
+
+
 def test_sem_ficha_cede_a_quem_esta_na_fila(repo: Path) -> None:
     """Quem não está na fila cede a ficha viva; sem ninguém, pega a vaga."""
     with _Vivo() as vivo:
@@ -157,9 +175,10 @@ def test_espera_checks_da_retentativa(repo: Path,
     _git(repo, "config", "revisor.retentarEsperaLockMin", "120")
     assert mod.espera_checks() == 7200
     _git(repo, "config", "revisor.retentarEsperaLockMin", "5")
-    assert mod.espera_checks() == 300
-    _git(repo, "config", "revisor.retentarEsperaLockMin", "lixo")
-    assert mod.espera_checks() == 90 * 60
+    assert mod.espera_checks() == mod.TEMPO_ESPERA_CHECK
+    for invalido in ("lixo", "NaN", "inf", "-inf"):
+        _git(repo, "config", "revisor.retentarEsperaLockMin", invalido)
+        assert mod.espera_checks() == 90 * 60
 
 
 def test_desde_fila_env_valido_ou_agora(

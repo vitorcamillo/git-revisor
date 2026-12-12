@@ -418,7 +418,8 @@ def test_branch_avanca_durante_consulta(repo, monkeypatch):
 
 
 @pytest.mark.parametrize("branch_atual,enviado", [("main", True),
-                                                  ("feature", False)])
+                                                  ("feature", False),
+                                                  ("troca", False)])
 def test_correcao_da_retentativa_so_vai_da_branch_do_pedido(
         repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         branch_atual: str, enviado: bool) -> None:
@@ -432,11 +433,23 @@ def test_correcao_da_retentativa_so_vai_da_branch_do_pedido(
     ruim = _commit(repo, {"a.txt": "2\n"}, "feat: b")
     _git(repo, "checkout", "-q", "-B", branch_atual)
 
-    def _fluxo(_sha: str, _rel: str, _topo: str, lote: list[str]) -> int:
-        _commit(repo, {"a.txt": "3\n"}, "fix: ajuste")
-        return 0
+    _git(repo, "config", "revisor.autopush", "true")
+    _git(repo, "checkout", "-q", "--detach")
+    novo = _commit(repo, {"a.txt": "3\n"}, "fix: ajuste")
+    _git(repo, "checkout", "-q", branch_atual)
+    monkeypatch.setattr(mod, "retomar_tentativa", lambda *_: novo)
+    monkeypatch.setattr(mod, "esta_aprovado", lambda sha: sha == novo)
+    monkeypatch.setattr(mod, "autopush", lambda *_: pytest.fail("push antecipado"))
+    if branch_atual == "troca":
+        git_out = mod.git_out
 
-    monkeypatch.setattr(mod, "fluxo_correcao", _fluxo)
+        def trocar(args, **kwargs):
+            valor = git_out(args, **kwargs)
+            if args == ["rev-parse", "HEAD"] and valor == novo:
+                _git(repo, "checkout", "-q", "main")
+            return valor
+
+        monkeypatch.setattr(mod, "git_out", trocar)
     monkeypatch.setenv("REVISOR_RETENTATIVA", "1")
     monkeypatch.setenv("REVISOR_RETENTATIVA_ORIGEM", f"{ruim}:refs/heads/main")
     rc = mod.corrigir_no_push([ruim], ruim, "rel", str(repo),
@@ -444,4 +457,6 @@ def test_correcao_da_retentativa_so_vai_da_branch_do_pedido(
     assert rc == 1
     no_remoto = _git(remoto, "rev-parse", "refs/heads/main").stdout.strip()
     head = _git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert (no_remoto == head) is enviado
+    assert mod.autopush_ativo()
+    assert head == (ruim if branch_atual == "troca" else novo)
+    assert no_remoto == (novo if enviado else _git(repo, "rev-parse", ruim + "^").stdout.strip())
