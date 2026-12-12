@@ -166,7 +166,7 @@ def test_rapido_lock_ocupado_pula_com_log(
         yield False
 
     monkeypatch.setattr(mod, "worktree_checks", _wt)
-    monkeypatch.setattr(mod, "trava", _travada)
+    monkeypatch.setattr(mod, "trava_vaga_checks", _travada)
     logs: list[str] = []
     monkeypatch.setattr(mod, "log", logs.append)
 

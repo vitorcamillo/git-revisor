@@ -101,11 +101,11 @@ def test_trava_checks_avisa_durante_espera_e_limpa_dentro(
     gravados: list[bool] = []
 
     @contextlib.contextmanager
-    def fake_trava(espera, arquivo=None):
+    def fake_trava(espera, fila=None):
         gravados.append(mod._aviso_vivo(mod.pasta_checks_esperando()))
         yield True
 
-    monkeypatch.setattr(mod, "trava", fake_trava)
+    monkeypatch.setattr(mod, "trava_vaga_checks", fake_trava)
     dentro: list[tuple[bool, bool]] = []
     with mod.trava_checks() as livre:
         dentro.append((livre,
@@ -120,11 +120,11 @@ def test_trava_checks_cede_nao_avisa(
     gravados: list[bool] = []
 
     @contextlib.contextmanager
-    def fake_trava(espera, arquivo=None):
+    def fake_trava(espera, fila=None):
         gravados.append(mod._aviso_vivo(mod.pasta_checks_esperando()))
         yield True
 
-    monkeypatch.setattr(mod, "trava", fake_trava)
+    monkeypatch.setattr(mod, "trava_vaga_checks", fake_trava)
     with mod.trava_checks(cede=True) as livre:
         assert livre is True
     assert gravados == [False]
@@ -134,10 +134,10 @@ def test_trava_checks_sem_lock_nao_deixa_aviso(
         repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Lock não obtido (yield False): nenhum aviso sobra na pasta global."""
     @contextlib.contextmanager
-    def fake_trava(espera, arquivo=None):
+    def fake_trava(espera, fila=None):
         yield False
 
-    monkeypatch.setattr(mod, "trava", fake_trava)
+    monkeypatch.setattr(mod, "trava_vaga_checks", fake_trava)
     with mod.trava_checks() as livre:
         assert livre is False
     pasta = mod.pasta_checks_esperando()

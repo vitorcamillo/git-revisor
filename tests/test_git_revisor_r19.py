@@ -3,14 +3,17 @@
 Depois de `revisor.retentarPacienciaMin`, a retentativa tenta o push mesmo
 com o lock de checks ocupado ou outro push esperando; o push leva
 `REVISOR_RETENTATIVA=1` e o hook espera o lock como fundo. O commit
-obsoleto (já no remoto ou não fast-forward) é detectado pelo rastreio e a
-retentativa desiste, apagando o pedido e a ref presa.
+obsoleto é detectado perguntando ao REMOTO (`ls-remote`): já presente (igual
+ou ancestral) desiste sem push; remoto que andou e tornou o push não
+fast-forward notifica "Push ficou obsoleto" e desiste. Consulta incerta não
+descarta o pedido.
 """
 from __future__ import annotations
 
 import importlib.util
 import json
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -56,6 +59,15 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return caminho
 
 
+@pytest.fixture()
+def remoto(repo: Path, tmp_path: Path) -> Path:
+    """Remoto bare real, com nome contendo `/` de propósito."""
+    bare = tmp_path / "remoto.git"
+    _git(tmp_path, "init", "-q", "--bare", str(bare))
+    _git(repo, "remote", "add", "equipe/origem", str(bare))
+    return bare
+
+
 class _Proc:
     """CompletedProcess mínimo para fakes de subprocess."""
 
@@ -68,8 +80,9 @@ class _Proc:
 
 def _gravar_git(monkeypatch: pytest.MonkeyPatch) -> tuple[list[list[str]],
                                                           list[dict]]:
-    """Envolve mod.git gravando chamadas; 'push' finge sucesso.
+    """Envolve mod.git gravando chamadas; só 'push' finge sucesso.
 
+    `ls-remote` e `merge-base` são reais: é deles que a retentativa decide.
     Devolve (chamadas não-push, pushes gravados com os argumentos e o
     `env_extra` recebido).
     """
@@ -89,13 +102,14 @@ def _gravar_git(monkeypatch: pytest.MonkeyPatch) -> tuple[list[list[str]],
 
 
 def _escrever_pedido(repo: Path, sha: str,
-                     local_ref: str = "refs/heads/main") -> Path:
+                     local_ref: str = "refs/heads/main",
+                     remote: str = "origem") -> Path:
     """Grava o pedido de retentativa do sha."""
     pasta = mod.base_dir() / "retentar-push"
     pasta.mkdir(parents=True, exist_ok=True)
     caminho = pasta / f"{sha}.json"
     caminho.write_text(json.dumps(
-        {"remote": "origem", "remote_ref": "refs/heads/main",
+        {"remote": remote, "remote_ref": "refs/heads/main",
          "local_ref": local_ref, "quando": mod.agora_iso()}),
         encoding="utf-8")
     return caminho
@@ -106,6 +120,15 @@ def _base_e_sha(repo: Path) -> str:
     _commit(repo, {"a.txt": "1\n"}, "feat: base")
     _git(repo, "checkout", "-q", "-b", "main")
     return _commit(repo, {"a.txt": "2\n"}, "feat: v1")
+
+
+def _condicoes_livres(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Memória, lock e fila livres; sono e aviso de desktop falsos."""
+    monkeypatch.setattr(mod, "mem_disponivel_mb", lambda: 99_999)
+    monkeypatch.setattr(mod, "lock_checks_ocupado", lambda: False)
+    monkeypatch.setattr(mod, "push_esperando", lambda: False)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(mod, "notificar", lambda _titulo, _msg: None)
 
 
 # ------------------------------------------------------------- paciência
@@ -132,79 +155,89 @@ def test_paciencia_esgotada_empurra_com_lock_ocupado(
 
 def test_antes_da_paciencia_espera_janela(
         repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prazo vence antes da paciência: nenhum push e rc 1."""
-    _git(repo, "config", "revisor.retentarMaxH", "0.01")
+    """Prazo vence antes da paciência: nenhum push e rc 1.
+
+    O relógio falso avança DENTRO do `sleep`; `monotonic` só devolve o
+    valor atual. Assim o laço espera de verdade as janelas de 60 s.
+    """
+    _git(repo, "config", "revisor.retentarMaxH", "0.05")  # 3 min < 10 min
     sha = _base_e_sha(repo)
     pedido = _escrever_pedido(repo, sha)
     _chamadas, pushes = _gravar_git(monkeypatch)
     monkeypatch.setattr(mod, "mem_disponivel_mb", lambda: 99_999)
-    monkeypatch.setattr(mod, "lock_checks_ocupado", lambda: True)
+    chamadas_lock = {"n": 0}
+
+    def lock_ocupado() -> bool:
+        chamadas_lock["n"] += 1
+        return True
+
+    monkeypatch.setattr(mod, "lock_checks_ocupado", lock_ocupado)
     monkeypatch.setattr(mod, "push_esperando", lambda: False)
-    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
     relogio = {"v": 0.0}
 
     def fake_monotonic() -> float:
-        relogio["v"] += 61.0
         return relogio["v"]
 
+    def fake_sleep(segundos: float) -> None:
+        relogio["v"] += segundos
+
     monkeypatch.setattr(mod.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(mod.time, "sleep", fake_sleep)
     avisos: list[tuple[str, str]] = []
     monkeypatch.setattr(mod, "notificar",
                         lambda titulo, msg: avisos.append((titulo, msg)))
     rc = mod.cmd_retentar_push(sha)
     assert rc == 1
     assert pushes == []
+    assert chamadas_lock["n"] >= 1
     assert any(titulo == "Push segue segurado" for titulo, _msg in avisos)
     assert not pedido.exists()
 
 
-def test_push_leva_env_retentativa(
+def test_push_leva_env_retentativa_e_desde(
         repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """O push da retentativa recebe env_extra={'REVISOR_RETENTATIVA': '1'}."""
+    """O push leva REVISOR_RETENTATIVA=1 e REVISOR_FILA_DESDE do pedido."""
     sha = _base_e_sha(repo)
-    _escrever_pedido(repo, sha)
+    pedido = _escrever_pedido(repo, sha)
+    quando = json.loads(pedido.read_text(encoding="utf-8"))["quando"]
+    desde_pedido = datetime.fromisoformat(quando).timestamp()
     _chamadas, pushes = _gravar_git(monkeypatch)
-    monkeypatch.setattr(mod, "mem_disponivel_mb", lambda: 99_999)
-    monkeypatch.setattr(mod, "lock_checks_ocupado", lambda: False)
-    monkeypatch.setattr(mod, "push_esperando", lambda: False)
-    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(mod, "notificar", lambda _titulo, _msg: None)
+    _condicoes_livres(monkeypatch)
     assert mod.cmd_retentar_push(sha) == 0
     assert len(pushes) == 1
-    assert pushes[0]["env_extra"] == {"REVISOR_RETENTATIVA": "1"}
+    env = pushes[0]["env_extra"]
+    assert env["REVISOR_RETENTATIVA"] == "1"
+    assert abs(float(env["REVISOR_FILA_DESDE"]) - desde_pedido) <= 1
 
 
 # -------------------------------------------------- commit obsoleto
 
 def test_ja_no_remoto_desiste_sem_push(
-        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Rastreio do remoto contém o sha (descendente): rc 0 sem push."""
+        repo: Path, monkeypatch: pytest.MonkeyPatch, remoto: Path) -> None:
+    """Remoto (ls-remote) já contém um descendente do sha: rc 0 sem push."""
     sha = _base_e_sha(repo)
     _git(repo, "checkout", "-q", "-b", "outra")
     descendente = _commit(repo, {"a.txt": "3\n"}, "feat: descendente")
     _git(repo, "checkout", "-q", "main")
-    _git(repo, "update-ref", "refs/remotes/origem/main", descendente)
-    pedido = _escrever_pedido(repo, sha)
+    _git(repo, "push", "-q", "equipe/origem",
+         f"{descendente}:refs/heads/main")
+    pedido = _escrever_pedido(repo, sha, remote="equipe/origem")
     _chamadas, pushes = _gravar_git(monkeypatch)
-    monkeypatch.setattr(mod, "mem_disponivel_mb", lambda: 99_999)
-    monkeypatch.setattr(mod, "lock_checks_ocupado", lambda: False)
-    monkeypatch.setattr(mod, "push_esperando", lambda: False)
-    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(mod, "notificar", lambda _titulo, _msg: None)
+    _condicoes_livres(monkeypatch)
     assert mod.cmd_retentar_push(sha) == 0
     assert pushes == []
     assert not pedido.exists()
 
 
 def test_nao_fast_forward_notifica_obsoleto(
-        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Rastreio fora da linha do sha: rc 1, notifica e apaga o pedido."""
+        repo: Path, monkeypatch: pytest.MonkeyPatch, remoto: Path) -> None:
+    """Remoto andou fora da linha do sha: rc 1, aviso e pedido apagado."""
     sha = _base_e_sha(repo)
     _git(repo, "checkout", "-q", "-b", "outra", "HEAD~1")
     fora = _commit(repo, {"a.txt": "3\n"}, "feat: fora da linha")
     _git(repo, "checkout", "-q", "main")
-    _git(repo, "update-ref", "refs/remotes/origem/main", fora)
-    pedido = _escrever_pedido(repo, sha)
+    _git(repo, "push", "-q", "equipe/origem", f"{fora}:refs/heads/main")
+    pedido = _escrever_pedido(repo, sha, remote="equipe/origem")
     _chamadas, pushes = _gravar_git(monkeypatch)
     monkeypatch.setattr(mod, "mem_disponivel_mb", lambda: 99_999)
     monkeypatch.setattr(mod, "lock_checks_ocupado", lambda: False)
@@ -220,22 +253,19 @@ def test_nao_fast_forward_notifica_obsoleto(
 
 
 def test_destacado_obsoleto_apaga_ref_presa(
-        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        repo: Path, monkeypatch: pytest.MonkeyPatch, remoto: Path) -> None:
     """Pedido em HEAD destacado obsoleto: a ref presa é removida no fim."""
     sha = _base_e_sha(repo)
     _git(repo, "checkout", "-q", "-b", "outra", "HEAD~1")
     fora = _commit(repo, {"a.txt": "3\n"}, "feat: fora da linha")
     _git(repo, "checkout", "-q", "main")
-    _git(repo, "update-ref", "refs/remotes/origem/main", fora)
+    _git(repo, "push", "-q", "equipe/origem", f"{fora}:refs/heads/main")
     ref_presa = f"refs/revisor/retentar/{sha}"
     _git(repo, "update-ref", ref_presa, sha)
-    pedido = _escrever_pedido(repo, sha, local_ref=sha)
+    pedido = _escrever_pedido(repo, sha, local_ref=sha,
+                              remote="equipe/origem")
     _chamadas, pushes = _gravar_git(monkeypatch)
-    monkeypatch.setattr(mod, "mem_disponivel_mb", lambda: 99_999)
-    monkeypatch.setattr(mod, "lock_checks_ocupado", lambda: False)
-    monkeypatch.setattr(mod, "push_esperando", lambda: False)
-    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(mod, "notificar", lambda _titulo, _msg: None)
+    _condicoes_livres(monkeypatch)
     assert mod.cmd_retentar_push(sha) == 1
     assert pushes == []
     assert not pedido.exists()
@@ -243,6 +273,56 @@ def test_destacado_obsoleto_apaga_ref_presa(
         ["git", "rev-parse", "-q", "--verify", ref_presa],
         cwd=repo, check=False, capture_output=True, text=True)
     assert solta.returncode != 0
+
+
+def test_ls_remote_falha_segue_push(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remoto inexistente (ls-remote falha): segue para o push, rc 0."""
+    sha = _base_e_sha(repo)
+    pedido = _escrever_pedido(repo, sha, remote="nao-existe")
+    _chamadas, pushes = _gravar_git(monkeypatch)
+    _condicoes_livres(monkeypatch)
+    assert mod.cmd_retentar_push(sha) == 0
+    assert len(pushes) == 1
+    assert not pedido.exists()
+
+
+def test_merge_base_incerto_nao_descarta(
+        repo: Path, monkeypatch: pytest.MonkeyPatch, remoto: Path) -> None:
+    """merge-base incerto (None) não descarta: push gravado, rc 0, sem aviso."""
+    sha = _base_e_sha(repo)
+    _git(repo, "checkout", "-q", "-b", "outra", "HEAD~1")
+    fora = _commit(repo, {"a.txt": "3\n"}, "feat: fora da linha")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "push", "-q", "equipe/origem", f"{fora}:refs/heads/main")
+    pedido = _escrever_pedido(repo, sha, remote="equipe/origem")
+    _chamadas, pushes = _gravar_git(monkeypatch)
+    monkeypatch.setattr(mod, "ancestral", lambda _a, _b, _topo: None)
+    monkeypatch.setattr(mod, "mem_disponivel_mb", lambda: 99_999)
+    monkeypatch.setattr(mod, "lock_checks_ocupado", lambda: False)
+    monkeypatch.setattr(mod, "push_esperando", lambda: False)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    avisos: list[tuple[str, str]] = []
+    monkeypatch.setattr(mod, "notificar",
+                        lambda titulo, msg: avisos.append((titulo, msg)))
+    assert mod.cmd_retentar_push(sha) == 0
+    assert len(pushes) == 1
+    assert not any(titulo == "Push ficou obsoleto" for titulo, _msg in avisos)
+    assert not pedido.exists()
+
+
+def test_sha_remoto_timeout_devolve_none(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Timeout do ls-remote é consulta incerta: sha_remoto devolve None."""
+    real = mod.git
+
+    def fake_git(args, cwd=None, timeout=mod.TEMPO_GIT, env_extra=None):
+        if args and args[0] == "ls-remote":
+            raise subprocess.TimeoutExpired(args, timeout)
+        return real(args, cwd=cwd, timeout=timeout, env_extra=env_extra)
+
+    monkeypatch.setattr(mod, "git", fake_git)
+    assert mod.sha_remoto("origem", "refs/heads/main", str(repo)) is None
 
 
 # --------------------------------------------------------- despacho do hook
