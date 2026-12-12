@@ -222,6 +222,11 @@ CORRECAO_MODELOS_PADRAO = {
     "claude": ("claude-opus-5-5", "high"),
 }
 _MODELO_CORRECAO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# zcode-worker valida o modelo contra seu catálogo; manter aqui somente os
+# modelos GLM reconhecidos pelo executor evita configurar um degrau que falha.
+_MODELOS_CORRECAO_POR_FAMILIA = {
+    "glm": ("GLM-5.3", "GLM-5.4"),
+}
 _ESFORCOS_CORRECAO = ("minimal", "low", "medium", "high", "xhigh", "max")
 _ESFORCOS_CORRECAO_POR_FAMILIA = {
     # O que cada executor aceita: zcode-worker, muse-ask, codex-ask e claude-ask.
@@ -5324,6 +5329,8 @@ def _ler_modelos_correcao() -> tuple[dict[str, tuple[str | None, str | None]], s
         valido = (isinstance(escolha, dict)
                   and isinstance(modelo, str)
                   and _MODELO_CORRECAO_RE.fullmatch(modelo) is not None
+                  and (familia not in _MODELOS_CORRECAO_POR_FAMILIA
+                       or modelo in _MODELOS_CORRECAO_POR_FAMILIA[familia])
                   and (esforco is None or
                        isinstance(esforco, str) and esforco in esforcos_validos))
         if not valido:

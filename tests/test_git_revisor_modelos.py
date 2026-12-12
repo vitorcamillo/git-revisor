@@ -41,13 +41,13 @@ def test_sem_arquivo_preserva_comandos_padrao(tmp_path, monkeypatch) -> None:
 def test_escolhas_validas_em_todas_as_familias(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     _escrever_config(tmp_path, {"modelos": {
-        "glm": {"modelo": "GLM-5.5", "esforco": "high"},
+        "glm": {"modelo": "GLM-5.4", "esforco": "high"},
         "muse": {"modelo": "muse-next", "esforco": "medium"},
         "codex": {"modelo": "codex-v2", "esforco": "xhigh"},
         "claude": {"modelo": "claude-sonnet-5-5", "esforco": "medium"},
     }})
     assert mod.modelos_correcao() == {
-        "glm": ("GLM-5.5", "high"), "muse": ("muse-next", "medium"),
+        "glm": ("GLM-5.4", "high"), "muse": ("muse-next", "medium"),
         "codex": ("codex-v2", "xhigh"),
         "claude": ("claude-sonnet-5-5", "medium"),
     }
@@ -58,8 +58,8 @@ def test_escolhas_validas_em_todas_as_familias(tmp_path, monkeypatch) -> None:
 def test_modelo_sem_esforco_usa_padrao_da_familia(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     _escrever_config(tmp_path, {"modelos": {
-        "glm": {"modelo": "GLM-6"}, "codex": {"modelo": "codex-v2"}}})
-    assert mod.modelos_correcao()["glm"] == ("GLM-6", "max")
+        "glm": {"modelo": "GLM-5.3"}, "codex": {"modelo": "codex-v2"}}})
+    assert mod.modelos_correcao()["glm"] == ("GLM-5.3", "max")
     assert mod.modelos_correcao()["codex"] == ("codex-v2", None)
 
 
@@ -69,6 +69,14 @@ def test_esforco_incompativel_cai_no_padrao_da_familia(tmp_path, monkeypatch) ->
         "codex": {"modelo": "codex-v2", "esforco": "max"}}})
     assert mod.modelos_correcao()["codex"] == PADROES["codex"]
     assert mod.comando_correcao("codex") == "codex-ask"
+
+
+def test_modelo_glm_nao_aceito_pelo_executor_cai_no_padrao(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    _escrever_config(tmp_path, {"modelos": {
+        "glm": {"modelo": "GLM-5.5", "esforco": "high"}}})
+    assert mod.modelos_correcao()["glm"] == PADROES["glm"]
+    assert mod.comando_correcao("glm") == COMANDOS_PADRAO["glm"]
 
 
 def test_esforco_minimal_do_codex_cai_no_padrao(tmp_path, monkeypatch) -> None:
@@ -93,7 +101,7 @@ def test_invalidos_sao_ignorados_individualmente(tmp_path, monkeypatch) -> None:
             "codex": PADROES["codex"], "claude": ("claude-ok", "high"),
         }
     modelos = {
-        "glm": {"modelo": "GLM-valid", "esforco": "high"},
+        "glm": {"modelo": "GLM-5.3", "esforco": "high"},
         "muse": {"modelo": "muse-ok", "esforco": "impossível"},
         "codex": "não é dict",
         "claude": {"modelo": "claude-ok", "esforco": None},
@@ -102,7 +110,7 @@ def test_invalidos_sao_ignorados_individualmente(tmp_path, monkeypatch) -> None:
     _escrever_config(tmp_path, {"modelos": modelos})
     efetivos = mod.modelos_correcao()
     assert efetivos == {
-        "glm": ("GLM-valid", "high"), "muse": PADROES["muse"],
+        "glm": ("GLM-5.3", "high"), "muse": PADROES["muse"],
         "codex": PADROES["codex"], "claude": ("claude-ok", "high"),
     }
     assert any("modelo de muse inválido" in item for item in logs)
@@ -122,7 +130,7 @@ def test_variavel_de_ambiente_vence_escolha(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "estado"))
     _escrever_config(tmp_path / "config", {"modelos": {
-        "glm": {"modelo": "GLM-6", "esforco": "low"}}})
+        "glm": {"modelo": "GLM-5.4", "esforco": "low"}}})
     monkeypatch.setenv("REVISOR_CMD_WORKER", "worker-custom --flag")
     monkeypatch.delenv("REVISOR_CMD_WORKER_MUSE", raising=False)
     monkeypatch.delenv("REVISOR_CMD_WORKER2", raising=False)
@@ -161,12 +169,12 @@ def test_subcomando_modelos_imprime_json(tmp_path, monkeypatch, capsys) -> None:
 ])
 def test_esforco_que_o_executor_recusa_cai_no_padrao(tmp_path, monkeypatch, familia, esforco) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    _escrever_config(tmp_path, {"modelos": {familia: {"modelo": "modelo-x", "esforco": esforco}}})
+    _escrever_config(tmp_path, {"modelos": {familia: {"modelo": "GLM-5.4" if familia == "glm" else "modelo-x", "esforco": esforco}}})
     assert mod.modelos_correcao()[familia] == PADROES[familia]
 
 
 @pytest.mark.parametrize("esforco", ["low", "high", "max"])
 def test_glm_aceita_os_esforcos_do_zcode_worker(tmp_path, monkeypatch, esforco) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    _escrever_config(tmp_path, {"modelos": {"glm": {"modelo": "glm-5.4", "esforco": esforco}}})
-    assert mod.modelos_correcao()["glm"] == ("glm-5.4", esforco)
+    _escrever_config(tmp_path, {"modelos": {"glm": {"modelo": "GLM-5.4", "esforco": esforco}}})
+    assert mod.modelos_correcao()["glm"] == ("GLM-5.4", esforco)
