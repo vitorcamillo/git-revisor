@@ -84,9 +84,12 @@ def test_rodar_worker_exit75_sem_reset_usa_padrao(
     monkeypatch.setattr(mod, "chamar_comando", falso_chamar)
     antes = time.time()
     mod.rodar_worker("tarefa", "/tmp")
+    depois = time.time()
     prazo = mod.sem_cota_ate("glm")
     assert prazo is not None
-    assert abs(prazo - (int(antes) + mod.COTA_ESPERA_PADRAO_S)) <= 5
+    # o prazo nasce entre antes e depois da chamada (máquina lenta demora)
+    assert (int(antes) + mod.COTA_ESPERA_PADRAO_S - 1 <= prazo
+            <= int(depois) + mod.COTA_ESPERA_PADRAO_S + 1)
 
 
 def test_rodar_worker_exit75_reset_distante_usa_padrao(
@@ -104,9 +107,12 @@ def test_rodar_worker_exit75_reset_distante_usa_padrao(
     monkeypatch.setattr(mod, "chamar_comando", falso_chamar)
     antes = time.time()
     mod.rodar_worker("tarefa", "/tmp")
+    depois = time.time()
     prazo = mod.sem_cota_ate("glm")
     assert prazo is not None
-    assert abs(prazo - (int(antes) + mod.COTA_ESPERA_PADRAO_S)) <= 5
+    # o prazo nasce entre antes e depois da chamada (máquina lenta demora)
+    assert (int(antes) + mod.COTA_ESPERA_PADRAO_S - 1 <= prazo
+            <= int(depois) + mod.COTA_ESPERA_PADRAO_S + 1)
 
 
 def test_rodar_worker_prazo_vencido_volta_a_chamar_e_apaga(
