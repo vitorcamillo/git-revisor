@@ -213,7 +213,16 @@ USO = ("uso: git revisor hook pre-commit|post-commit|pre-push <remote> <url> | "
        "revisar <sha> | revisar-adiado <sha> | corrigir <sha> | "
        "corrigir-push <sha> | retentar-push <sha> | suite-completa <sha> | "
        "qa <sha> | qa escapou \"<texto>\" | pendentes | "
-       "status [<sha>] | ligar | desligar | instalar | desinstalar | limpar")
+       "status [<sha>] | modelos | ligar | desligar | instalar | desinstalar | limpar")
+
+CORRECAO_MODELOS_PADRAO = {
+    "glm": ("GLM-5.4", "max"),
+    "muse": ("muse-wonder-1.0", "max"),
+    "codex": (None, None),
+    "claude": ("claude-opus-5-5", "high"),
+}
+_MODELO_CORRECAO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_ESFORCOS_CORRECAO = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
 # ---------------------------------------------------------------- ambiente/git
@@ -5286,6 +5295,78 @@ def ordem_correcao(padrao: tuple[str, ...]) -> tuple[str, ...]:
     return padrao
 
 
+def _ler_modelos_correcao() -> tuple[dict[str, tuple[str | None, str | None]], set[str]]:
+    """Lê escolhas válidas do painel; valores ruins não afetam as demais famílias."""
+    resultado = dict(CORRECAO_MODELOS_PADRAO)
+    try:
+        dados = json.loads(arquivo_ordem_correcao().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return resultado, set()
+    escolhas = dados.get("modelos") if isinstance(dados, dict) else None
+    if not isinstance(escolhas, dict):
+        return resultado, set()
+    escolhidos: set[str] = set()
+    for familia, escolha in escolhas.items():
+        if familia not in CORRECAO_MODELOS_PADRAO:
+            log(f"ordem.json da correção: modelo de {familia} inválido; usando o padrão")
+            continue
+        padrao_modelo, padrao_esforco = CORRECAO_MODELOS_PADRAO[familia]
+        modelo = escolha.get("modelo") if isinstance(escolha, dict) else None
+        esforco = escolha.get("esforco") if isinstance(escolha, dict) else None
+        valido = (isinstance(escolha, dict)
+                  and isinstance(modelo, str)
+                  and _MODELO_CORRECAO_RE.fullmatch(modelo) is not None
+                  and (esforco is None or
+                       isinstance(esforco, str) and esforco in _ESFORCOS_CORRECAO))
+        if not valido:
+            log(f"ordem.json da correção: modelo de {familia} inválido; usando o padrão")
+            continue
+        resultado[familia] = (modelo, esforco if esforco is not None else padrao_esforco)
+        escolhidos.add(familia)
+    return resultado, escolhidos
+
+
+def modelos_correcao() -> dict[str, tuple[str | None, str | None]]:
+    """Modelos e esforços efetivos da cadeia de correção."""
+    return _ler_modelos_correcao()[0]
+
+
+def comando_correcao(familia: str) -> str:
+    """Comando padrão do degrau, parametrizado pela configuração do painel."""
+    modelo, esforco = modelos_correcao()[familia]
+    if familia in ("glm", "muse"):
+        ferramenta = "zcode-worker" if familia == "glm" else "muse-ask"
+        return f"{ferramenta} --model {modelo} --effort {esforco} --timeout 1500"
+    if familia == "codex":
+        partes = ["codex-ask"]
+        if modelo is not None:
+            partes.extend(("--model", modelo))
+        if esforco is not None:
+            partes.extend(("--effort", esforco))
+        return " ".join(partes)
+    if familia == "claude":
+        return f"claude-ask --model {modelo} --effort {esforco}"
+    raise KeyError(familia)
+
+
+def cmd_modelos() -> int:
+    """Imprime configuração efetiva e padrões, inclusive fora de um repositório."""
+    efetivos, escolhidos = _ler_modelos_correcao()
+    correcao = {}
+    for familia, (modelo, esforco) in efetivos.items():
+        padrao_modelo, padrao_esforco = CORRECAO_MODELOS_PADRAO[familia]
+        correcao[familia] = {
+            "modelo": modelo,
+            "esforco": esforco,
+            "padrao": {"modelo": padrao_modelo, "esforco": padrao_esforco},
+            "escolhido": familia in escolhidos,
+        }
+    revisao = comando("REVISOR_CMD_REVISAR", "codex-ask")[0]
+    print(json.dumps({"schema": 1, "revisao": revisao, "correcao": correcao},
+                     ensure_ascii=False))
+    return 0
+
+
 def _rodar_cadeia(tarefa: str, cwd: str) -> str | None:
     """Roda o worker em cadeia (GLM → Muse → Luna → Opus 5.5); devolve a família
     do degrau que deu certo ("glm", "muse", "codex" ou "claude"), ou None se
@@ -5293,17 +5374,13 @@ def _rodar_cadeia(tarefa: str, cwd: str) -> str | None:
     (zcode/muse/codex/claude); senão, da posição do degrau na cadeia.
     """
     degraus = (("REVISOR_CMD_WORKER",
-                # GLM-5.4 max: correção errada custa outra rodada de revisão;
-                # --timeout abaixo do TEMPO_WORKER para o worker fechar sozinho
-                "zcode-worker --model GLM-5.4 --effort max --timeout 1500",
+                comando_correcao("glm"),
                 "edit"),
-               # Muse wonder max SEM contributor: o hook roda em qualquer repo
                ("REVISOR_CMD_WORKER_MUSE",
-                "muse-ask --model muse-wonder-1.0 --effort max --timeout 1500",
+                comando_correcao("muse"),
                 "write"),
-               ("REVISOR_CMD_WORKER2", "codex-ask", "write"),
-               # último recurso: Opus 5.5 alto (gasta a cota do Claude); a correção sempre passa de novo pelo revisor
-               ("REVISOR_CMD_WORKER3", "claude-ask --model claude-opus-5-5 --effort high",
+               ("REVISOR_CMD_WORKER2", comando_correcao("codex"), "write"),
+               ("REVISOR_CMD_WORKER3", comando_correcao("claude"),
                 "write"))
     familias = ("glm", "muse", "codex", "claude")
     por_familia = dict(zip(familias, degraus))
@@ -9732,6 +9809,8 @@ def despachar(sub: str, args: list[str]) -> int:
         return cmd_pendentes()
     if sub == "status" and len(args) <= 1:
         return cmd_status(args[0] if args else None)
+    if sub == "modelos" and not args:
+        return cmd_modelos()
     if sub == "ligar" and not args:
         return cmd_ligar(True)
     if sub == "desligar" and not args:
