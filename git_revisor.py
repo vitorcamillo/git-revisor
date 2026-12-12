@@ -495,6 +495,17 @@ def check_ocupado(relatorio: str) -> bool:
          CHECK_CEDIDO))
 
 
+def push_em_primeiro_plano() -> bool:
+    """True se este pre-push roda em primeiro plano (espera curta pelo lock).
+
+    O push interno do autopush (`REVISOR_TRAVA_SEGURA=1`) e a retentativa
+    (`REVISOR_RETENTATIVA=1`) já rodam em fundo: esperam o lock de checks
+    por `TEMPO_ESPERA_CHECK`.
+    """
+    return (os.environ.get("REVISOR_TRAVA_SEGURA") != "1"
+            and os.environ.get("REVISOR_RETENTATIVA") != "1")
+
+
 def espera_checks() -> float:
     """Segundos de espera pelo lock global de checks.
 
@@ -592,6 +603,21 @@ def mem_minima_mb() -> int:
         return max(1, int(cfg("memMinimaMb", "3072")))
     except ValueError:
         return 3072
+
+
+def retentar_paciencia_s() -> float:
+    """Segundos de paciência antes de tentar o push mesmo com a fila ocupada.
+
+    Lê `revisor.retentarPacienciaMin` (padrão 10) e devolve minutos × 60.
+    Valor inválido ou negativo vale 10 min; 0 é permitido (tenta já).
+    """
+    try:
+        valor = int(cfg("retentarPacienciaMin", "10"))
+    except ValueError:
+        valor = 10
+    if valor < 0:
+        valor = 10
+    return valor * 60.0
 
 
 def esperar_memoria(limite_s: int = 600,
@@ -6460,13 +6486,32 @@ def cmd_corrigir_push(sha_curto: str) -> int:
             pass
 
 
+def ref_rastreio(remote: str, remote_ref: str) -> str | None:
+    """Ref de rastreio local do remoto para uma branch; None se não for branch.
+
+    Só monta `refs/remotes/<remote>/<ramo>` quando `remote_ref` é
+    `refs/heads/...` e `remote` é um nome simples (sem `/` nem `:`), para
+    não confundir URL de remoto com nome.
+    """
+    if (remote_ref.startswith("refs/heads/")
+            and "/" not in remote and ":" not in remote):
+        return f"refs/remotes/{remote}/{remote_ref[len('refs/heads/'):]}"
+    return None
+
+
 def cmd_retentar_push(sha_curto: str) -> int:
     """Subcomando retentar-push: espera a máquina liberar e envia o push segurado.
 
     Espera até `revisor.retentarMaxH` horas (padrão 6) em ciclos de 60 s até
-    memória ≥ `revisor.memMinimaMb`, lock de checks livre e nenhum push
-    esperando. Se a branch local (`local_ref`) não aponta mais para o sha,
-    desiste sem push: o próximo push cobre. Roda `git push <remote>
+    memória ≥ `revisor.memMinimaMb` e a janela livre (lock de checks livre e
+    nenhum push esperando). Depois de `revisor.retentarPacienciaMin` (padrão
+    10) minutos, tenta o push mesmo com a fila ocupada: o `git push` da
+    retentativa leva `REVISOR_RETENTATIVA=1` e o hook espera o lock por
+    `TEMPO_ESPERA_CHECK`. Se a branch local (`local_ref`) não aponta mais
+    para o sha, desiste sem push: o próximo push cobre. Antes de tentar,
+    confere o rastreio do remoto: commit já contido nele desiste sem push;
+    rastreio que andou e tornaria o push não fast-forward notifica "Push
+    ficou obsoleto" e desiste. Roda `git push <remote>
     <local_ref>:<remote_ref>` (timeout de 3 h) e notifica o resultado. Se o
     push for segurado DE NOVO pelo hook (marcador retentável), volta ao
     laço de espera dentro do mesmo prazo e até `MAX_SEGURADAS_RETENTAR`
@@ -6496,14 +6541,18 @@ def cmd_retentar_push(sha_curto: str) -> int:
     # pedido de HEAD destacado: local_ref é o próprio sha (não há branch
     # que possa andar); o commit está preso em PREFIXO_REF_RETENTAR<sha>
     destacado = local_ref == sha
+    ramo = (remote_ref[len("refs/heads/"):]
+            if remote_ref.startswith("refs/heads/") else remote_ref)
     try:
         horas = float(cfg("retentarMaxH", "6"))
     except ValueError:
         horas = 6.0
     if horas <= 0:
         horas = 6.0
-    fim = time.monotonic() + horas * 3600
+    inicio = time.monotonic()
+    fim = inicio + horas * 3600
     seguradas = 0
+    paciencia_logada = False
     aviso_global = marcar_check_esperando()
     try:
         while True:
@@ -6524,13 +6573,40 @@ def cmd_retentar_push(sha_curto: str) -> int:
                     return 1
                 log("retentar-push: branch andou; o próximo push cobre")
                 return 0
+            rastreio = ref_rastreio(remote, remote_ref)
+            if rastreio:
+                p_rastreio = git(["rev-parse", "-q", "--verify",
+                                  f"{rastreio}^{{commit}}"], cwd=topo)
+                if p_rastreio.returncode == 0 and p_rastreio.stdout.strip():
+                    rastreado = p_rastreio.stdout.strip()
+                    if git(["merge-base", "--is-ancestor", sha, rastreado],
+                           cwd=topo).returncode == 0:
+                        log(f"retentar-push {sha7(sha)}: já está no remoto; "
+                            "sem push")
+                        return 0
+                    if git(["merge-base", "--is-ancestor", rastreado, sha],
+                           cwd=topo).returncode != 0:
+                        notificar(
+                            "Push ficou obsoleto",
+                            f"{sha7(sha)}: {remote}/{ramo} andou e este commit "
+                            "não é mais fast-forward; sem retentativa")
+                        return 1
             mb = mem_disponivel_mb()
-            if ((mb is None or mb >= mem_minima_mb())
-                    and not lock_checks_ocupado()
-                    and not push_esperando()):
+            mem_ok = mb is None or mb >= mem_minima_mb()
+            paciencia_esgotada = (
+                time.monotonic() - inicio >= retentar_paciencia_s())
+            janela_livre = (not lock_checks_ocupado()
+                            and not push_esperando())
+            if mem_ok and (paciencia_esgotada or janela_livre):
+                if (paciencia_esgotada and not janela_livre
+                        and not paciencia_logada):
+                    log(f"retentar-push {sha7(sha)}: paciência esgotada; "
+                        "entrando na fila do lock")
+                    paciencia_logada = True
                 try:
                     p = git(["push", remote, f"{local_ref}:{remote_ref}"],
-                            cwd=topo, timeout=3 * 3600)
+                            cwd=topo, timeout=3 * 3600,
+                            env_extra={"REVISOR_RETENTATIVA": "1"})
                 except (subprocess.TimeoutExpired, OSError) as exc:
                     notificar("Push ainda bloqueado",
                               f"Push ainda bloqueado: {exc}"[:500])
@@ -9767,8 +9843,9 @@ def cmd_hook(args: list[str]) -> int:
         return hook_post_commit()
     if nome == "pre-push" and len(args) == 3:
         global _PUSH_PRIMEIRO_PLANO
-        # push interno (retentativa/autopush) já roda em fundo: espera longa
-        _PUSH_PRIMEIRO_PLANO = os.environ.get("REVISOR_TRAVA_SEGURA") != "1"
+        # push interno (autopush/retentativa) já roda em fundo: espera o
+        # lock de checks por TEMPO_ESPERA_CHECK em vez de prender o terminal
+        _PUSH_PRIMEIRO_PLANO = push_em_primeiro_plano()
         entrada = sys.stdin.read()
         return hook_pre_push(args[1], args[2], entrada)
     print(f"revisor: hook desconhecido: {' '.join(args)}", file=sys.stderr)
