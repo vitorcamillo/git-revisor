@@ -79,6 +79,17 @@ def test_modelo_glm_nao_aceito_pelo_executor_cai_no_padrao(tmp_path, monkeypatch
     assert mod.comando_correcao("glm") == COMANDOS_PADRAO["glm"]
 
 
+@pytest.mark.parametrize("modelo", ["glm-5.4", "GLM-5.3-Flash", "glm-5.3", "FLASH"])
+def test_glm_aceita_catalogo_canonico_sem_diferenciar_caixa(
+        tmp_path, monkeypatch, modelo) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    _escrever_config(tmp_path, {"modelos": {
+        "glm": {"modelo": modelo, "esforco": "high"}}})
+    assert mod.modelos_correcao()["glm"] == (modelo, "high")
+    assert mod.comando_correcao("glm") == (
+        f"zcode-worker --model {modelo} --effort high --timeout 1500")
+
+
 def test_esforco_minimal_do_codex_cai_no_padrao(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     _escrever_config(tmp_path, {"modelos": {
