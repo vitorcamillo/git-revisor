@@ -5049,6 +5049,15 @@ def corrigir_no_push(novos: list[str], local_sha: str, relatorio: str, topo: str
     elif remote and remote_ref and os.environ.get("REVISOR_RETENTATIVA") == "1":
         if not depois:
             return 1
+        # só envia se a correção entrou na própria branch do pedido; em outra
+        # branch (mesmo descendente) levaria commits alheios ao destino
+        pedido = os.environ.get("REVISOR_RETENTATIVA_ORIGEM", "").partition(":")[2]
+        atual = git(["symbolic-ref", "-q", "HEAD"], cwd=topo).stdout.strip()
+        if not pedido.startswith("refs/heads/") or atual != pedido:
+            print("push bloqueado: correção aplicada fora da branch da "
+                  f"retentativa ({atual or 'HEAD destacado'} ≠ {pedido or '?'}); "
+                  "nada enviado")
+            return 1
         destino = [remote, f"{depois}:{remote_ref}"]
     # o pre-push filho não pode repegar o lock que este processo já segura
     try:

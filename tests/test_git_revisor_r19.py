@@ -415,3 +415,33 @@ def test_branch_avanca_durante_consulta(repo, monkeypatch):
     monkeypatch.setattr(mod, "sha_remoto", consulta)
     assert mod.cmd_retentar_push(sha) == 0
     assert not pushes
+
+
+@pytest.mark.parametrize("branch_atual,enviado", [("main", True),
+                                                  ("feature", False)])
+def test_correcao_da_retentativa_so_vai_da_branch_do_pedido(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        branch_atual: str, enviado: bool) -> None:
+    """Correção que entrou em outra branch (mesmo descendente) não é enviada."""
+    remoto = tmp_path / "remoto-corr.git"
+    _git(tmp_path, "init", "-q", "--bare", str(remoto))
+    _git(repo, "remote", "add", "corr", str(remoto))
+    _git(repo, "checkout", "-q", "-B", "main")
+    _commit(repo, {"a.txt": "1\n"}, "feat: a")
+    _git(repo, "push", "-q", "corr", "HEAD:refs/heads/main")
+    ruim = _commit(repo, {"a.txt": "2\n"}, "feat: b")
+    _git(repo, "checkout", "-q", "-B", branch_atual)
+
+    def _fluxo(_sha: str, _rel: str, _topo: str, lote: list[str]) -> int:
+        _commit(repo, {"a.txt": "3\n"}, "fix: ajuste")
+        return 0
+
+    monkeypatch.setattr(mod, "fluxo_correcao", _fluxo)
+    monkeypatch.setenv("REVISOR_RETENTATIVA", "1")
+    monkeypatch.setenv("REVISOR_RETENTATIVA_ORIGEM", f"{ruim}:refs/heads/main")
+    rc = mod.corrigir_no_push([ruim], ruim, "rel", str(repo),
+                              remote="corr", remote_ref="refs/heads/main")
+    assert rc == 1
+    no_remoto = _git(remoto, "rev-parse", "refs/heads/main").stdout.strip()
+    head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert (no_remoto == head) is enviado
