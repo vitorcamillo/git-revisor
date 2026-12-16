@@ -870,8 +870,11 @@ def test_suite_em_cache_dispensa_reserva(repo, remoto, monkeypatch,
         assert mod.rodar_checks(local, str(repo), base=base) == (True, "")
 
 
-def test_falha_de_outra_branch_nao_reserva(repo, remoto):
-    base, local = _base_e_local(repo)
+@pytest.mark.parametrize("arquivo", ["b.txt", "web/package.json"])
+def test_falha_de_outra_branch_nao_reserva(repo, arquivo, monkeypatch):
+    base = _commit(repo, {"a.txt": "base"}, "feat: base")
+    local = _commit(repo, {arquivo: "{}"}, "feat: local")
+    _git(repo, "config", "revisor.cacheChecks", "false")
     _git(repo, "checkout", "-q", "-b", "outra", base)
     fora = _commit(repo, {"api/a.py": "x = 1"}, "feat: outra")
     _git(repo, "checkout", "-q", "main")
@@ -880,6 +883,8 @@ def test_falha_de_outra_branch_nao_reserva(repo, remoto):
     mod.base_dir().mkdir(parents=True, exist_ok=True)
     (mod.base_dir() / "suite-falhou.json").write_text(json.dumps({"sha": fora, "base": fora}))
     assert not mod._precisa_vaga(local, str(repo), base)
+    monkeypatch.setattr(mod, "trava_checks", _proibido("vaga"))
+    assert mod.rodar_checks(local, str(repo), base=base) == (True, "")
 
 
 def test_falha_com_cobertura_em_cache_dispensa_reserva(repo, remoto):

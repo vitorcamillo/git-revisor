@@ -3784,7 +3784,8 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
     # caminho completo: a falha registrada pode cobrir arquivos fora do
     # diff base..sha (vale também para a suíte em fundo forçada) — sem a
     # união, o filtro de cobertura pularia o check que falhou
-    arquivos_check = _arquivos_check_completo(sha, topo, arquivos)
+    arquivos_check = (_arquivos_check_completo(sha, topo, arquivos)
+                      if not selecionado or falha_suite else arquivos)
     ok, rel = _rodar_checks_completos(sha, topo, arquivos_check, abortar,
                                       **extra)
     if ok and falha_suite:
@@ -4879,10 +4880,9 @@ def _precisa_vaga(sha: str, topo: str, base: str,
     if diff.returncode:
         return True
     arquivos = [a.strip() for a in diff.stdout.splitlines() if a.strip()]
-    if not selecionado or falha or (
-            not so_herdados and any(_forca_completo(a) for a in arquivos)):
+    if ampliar:
         arquivos = _arquivos_check_completo(sha, topo, arquivos)
-        if ampliar and suite_completa_em_cache(
+        if suite_completa_em_cache(
                 sha, topo, base, arquivos, todos=arquivos is None):
             return False
     if not manuais:
