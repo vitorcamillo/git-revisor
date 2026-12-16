@@ -59,7 +59,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "global-config"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    for variavel in ("REVISOR_FILA_DESDE", "REVISOR_RETENTATIVA",
+    for variavel in (mod.ENV_RESULTADO_PUSH, "REVISOR_FILA_DESDE", "REVISOR_RETENTATIVA",
                      "REVISOR_RETENTATIVA_ORIGEM", "REVISOR_TRAVA_SEGURA",
                      "REVISOR_SEM_CORRECAO", "REVISOR_PULAR"):
         monkeypatch.delenv(variavel, raising=False)
@@ -415,8 +415,9 @@ def test_criterio7_push_forcado_desde_o_inicio_nao_e_barrado(
 
 # --------------------------------------------------------------- critério 8
 
+@pytest.mark.parametrize("com_canal", [False, True])
 def test_criterio8_retentar_reconhece_obsoleto_uma_vez(
-        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        com_canal: bool, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Saída com PUSH_OBSOLETO: notifica uma vez, apaga pedido, sem laço."""
     sha = _commit(repo, {"a.txt": "1\n"}, "feat: base")
     pedido = _escrever_pedido(repo, sha)
@@ -427,7 +428,7 @@ def test_criterio8_retentar_reconhece_obsoleto_uma_vez(
         if args and args[0] == "push":
             pushes.append(list(args))
             canal = (kwargs.get("env_extra") or {}).get(mod.ENV_RESULTADO_PUSH)
-            if canal:
+            if com_canal and canal:
                 Path(canal).write_text(mod.PUSH_OBSOLETO + "\n", encoding="utf-8")
             return subprocess.CompletedProcess(
                 ["git", *args], 1, mod.PUSH_OBSOLETO + "\n", "")
@@ -528,8 +529,12 @@ def test_status_mostra_quem_segura_a_vaga_sem_ficha(
     assert mod.linhas_fila_checks() == []
 
 
+@pytest.mark.parametrize("saida", [
+    "FAIL test_x: esperado " + mod.PUSH_OBSOLETO + mod.PUSH_SUBSTITUIDO,
+    mod._relatorio_check("pytest", "1", "FAIL test_x\n" + mod.PUSH_OBSOLETO),
+])
 def test_marcador_na_saida_de_teste_nao_vale_como_resultado(
-        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        saida, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Marcador só na saída (ex.: teste falho que o imprime) não encerra ok."""
     sha = _commit(repo, {"a.txt": "1\n"}, "feat: base")
     pedido = _escrever_pedido(repo, sha)
@@ -539,7 +544,7 @@ def test_marcador_na_saida_de_teste_nao_vale_como_resultado(
         if args and args[0] == "push":
             return subprocess.CompletedProcess(
                 ["git", *args], 1,
-                "FAIL test_x: esperado " + mod.PUSH_SUBSTITUIDO + "\n", "")
+                saida + "\n", "")
         return real_git(args, **kwargs)
 
     monkeypatch.setattr(mod, "git", fake_git)
@@ -635,3 +640,134 @@ def test_qa_em_fundo_nasce_sem_as_variaveis_do_push(
     assert not set(_VARS_PUSH) & set(env)
     fonte = inspect.getsource(mod.disparar_qa)
     assert "env_fundo()" in fonte and "**os.environ" not in fonte
+
+@pytest.mark.parametrize("caso", ["obsoleto", "publicado", "branch", "criacao", "segunda"])
+def test_ia_primeiro_reconfere_antes_do_rapido(
+        repo, remoto, monkeypatch, caso, capsys):
+    base, local = _base_e_local(repo)
+    fora = _remoto_fora_da_linha(repo, base)
+    _git(repo, "config", "--unset", "revisor.ordem")
+    _git(repo, "config", "revisor.check", "true")
+    _mocks_push(monkeypatch)
+    for nome in ("rodar_checks_rapidos", "rodar_checks", "revisar_diff"):
+        monkeypatch.setattr(mod, nome, _proibido(nome))
+    relogio = _falso_tempo(monkeypatch)
+    ref = "refs/heads/main"
+    if caso == "branch":
+        monkeypatch.setenv("REVISOR_RETENTATIVA", "1")
+        monkeypatch.setenv("REVISOR_RETENTATIVA_ORIGEM", f"{local}:{ref}")
+
+    @contextlib.contextmanager
+    def espera(cede=False):
+        relogio["t"] += 31
+        if caso == "branch":
+            _commit(repo, {"m.txt": "andou"}, "feat: move")
+        yield True
+
+    monkeypatch.setattr(mod, "trava_checks", espera)
+    alvo = {"publicado": local, "segunda": base}.get(caso, fora)
+    monkeypatch.setattr(mod, "sha_remoto",
+                        lambda remote, nome, topo: alvo if nome == ref else fora)
+    entrada = _entrada(ref, local, ref, "0" * 40 if caso == "criacao" else base)
+    if caso == "segunda":
+        entrada += _entrada(ref, local, "refs/heads/outra", base)
+    assert mod.hook_pre_push("origin", str(remoto), entrada) == int(caso != "publicado")
+    if caso != "publicado":
+        marcador = mod.PUSH_SUBSTITUIDO if caso == "branch" else mod.PUSH_OBSOLETO
+        assert marcador in capsys.readouterr().out
+
+
+def test_canal_nao_herdado(monkeypatch):
+    monkeypatch.setenv(mod.ENV_RESULTADO_PUSH, "externo")
+    assert mod.ENV_RESULTADO_PUSH not in mod.env_limpo()
+
+
+@pytest.mark.parametrize("confirmado", [True, False])
+def test_recusa_apos_publicacao(repo, remoto, monkeypatch, confirmado):
+    base, local = _base_e_local(repo)
+    _escrever_pedido(repo, local)
+    _condicoes_retentar_livres(monkeypatch)
+    real_git = mod.git
+    avisos = []
+    monkeypatch.setattr(mod, "notificar", lambda *args: avisos.append(args))
+
+    def fake_git(args, **kwargs):
+        if args[0] == "push":
+            monkeypatch.setenv(mod.ENV_RESULTADO_PUSH, kwargs["env_extra"][mod.ENV_RESULTADO_PUSH])
+            monkeypatch.setattr(mod, "sha_remoto", lambda *a: local)
+            mod._reconferir_push_ref(local, "origin", "refs/heads/main", str(repo), base)
+            monkeypatch.setattr(mod, "sha_remoto", lambda *a: local if confirmado else base)
+            return subprocess.CompletedProcess(args, 1, "", "rejected")
+        return real_git(args, **kwargs)
+
+    monkeypatch.setattr(mod, "git", fake_git)
+    assert mod.cmd_retentar_push(local) == int(not confirmado)
+    assert bool(avisos) == (not confirmado)
+
+@pytest.mark.parametrize("ativo", [True, False])
+def test_ia_primeiro_sem_segunda_espera(repo, remoto, monkeypatch, ativo):
+    base, local = _base_e_local(repo)
+    _git(repo, "config", "--unset", "revisor.ordem")
+    _git(repo, "config", "revisor.autoCheck", "false")
+    if ativo:
+        _git(repo, "config", "revisor.check", "true")
+        _git(repo, "config", "revisor.checkRapidoCmd", "true")
+        _git(repo, "config", "revisor.checkRapido", "true")
+    _mocks_push(monkeypatch)
+    _aprova_ia(monkeypatch)
+    relogio = _falso_tempo(monkeypatch)
+    esperas = []
+
+    @contextlib.contextmanager
+    def espera(cede=False):
+        segundos = 31 if esperas else 0
+        esperas.append(segundos)
+        relogio["t"] += segundos
+        yield True
+
+    monkeypatch.setattr(mod, "trava_checks", espera)
+    monkeypatch.setattr(mod, "trava_vaga_checks", _proibido("nova vaga"))
+    ref = "refs/heads/main"
+    entrada = _entrada(ref, local, ref, base)
+    assert mod.hook_pre_push("origin", str(remoto), entrada) == 0
+    assert esperas == ([0] if ativo else [])
+
+
+def test_reserva_esgotada_nao_bloqueia_o_push(repo, remoto, monkeypatch):
+    """Sem vaga no prazo da reserva, segue sem reserva e o final decide."""
+    base, local = _base_e_local(repo)
+    _git(repo, "config", "--unset", "revisor.ordem")
+    _git(repo, "config", "revisor.check", "true")
+    _mocks_push(monkeypatch)
+    _aprova_ia(monkeypatch)
+    monkeypatch.setattr(mod, "rodar_checks_rapidos",
+                        lambda *a, **k: (True, ""))
+    finais: list[dict] = []
+
+    def final(*a, **k):
+        finais.append(k)
+        return True, ""
+
+    monkeypatch.setattr(mod, "rodar_checks", final)
+
+    @contextlib.contextmanager
+    def esgotada(cede=False):
+        yield False
+
+    monkeypatch.setattr(mod, "trava_checks", esgotada)
+    ref = "refs/heads/main"
+    assert mod.hook_pre_push("origin", str(remoto),
+                             _entrada(ref, local, ref, base)) == 0
+    assert len(finais) == 1 and not finais[0].get("vaga_reservada")
+
+
+@pytest.mark.parametrize("selecionado", [True, False])
+def test_suite_em_cache_dispensa_reserva(repo, remoto, monkeypatch,
+                                        selecionado):
+    """Suíte completa em cache não reserva vaga, com ou sem seleção."""
+    base, local = _base_e_local(repo)
+    _git(repo, "config", "revisor.check", "true")
+    if selecionado:
+        _git(repo, "config", "revisor.checkFinal", "selecionado")
+    monkeypatch.setattr(mod, "suite_completa_em_cache", lambda *a: True)
+    assert mod._precisa_vaga(local, str(repo), base) is False

@@ -142,7 +142,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -244,6 +244,7 @@ _ESFORCOS_CORRECAO_POR_FAMILIA = {
 def env_limpo(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Ambiente herdado sem variáveis do git que confundiriam um cwd explícito."""
     env = dict(os.environ)
+    env.pop(ENV_RESULTADO_PUSH, None)
     for chave in SEM_HERDAR:
         env.pop(chave, None)
     if extra:
@@ -3266,7 +3267,8 @@ def _toca_codigo(prefixo: str, arquivos: list[str]) -> bool:
 
 def _rodar_checks_selecionados(
         sha: str, topo: str, arquivos: list[str],
-        reconferir: Callable[[], str] | None = None) -> tuple[bool, str]:
+        reconferir: Callable[[], str] | None = None,
+        vaga_reservada: bool = False) -> tuple[bool, str]:
     """Check final com seleção de testes (`revisor.checkFinal=selecionado`).
 
     Mesma origem de checks que `rodar_checks` (manuais de `revisor.check`,
@@ -3349,7 +3351,7 @@ def _rodar_checks_selecionados(
                 efetivo = lista
             comandos.append((prefixo, efetivo, cwd_rel, eh_manual))
         inicio_trava = time.monotonic()
-        with trava_checks() as livre:
+        with (nullcontext(True) if vaga_reservada else trava_checks()) as livre:
             interrompido = _reconferir_apos_espera(inicio_trava, reconferir)
             if interrompido != "vale":
                 _fechar_pulos(pulos)
@@ -3641,7 +3643,8 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
                  forcar_completo: bool = False,
                  abortar: Callable[[], bool] | None = None,
                  so_herdados: bool = False,
-                 reconferir: Callable[[], str] | None = None) -> tuple[bool, str]:
+                 reconferir: Callable[[], str] | None = None,
+                 vaga_reservada: bool = False) -> tuple[bool, str]:
     """Roda os checks num worktree temporário de `sha`.
 
     `so_herdados` (push em que todo commit herdou aprovação por patch: o
@@ -3691,6 +3694,8 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
     # só repassa a reconferência quando existe: quem substitui estas funções
     # (testes, extensões) com a assinatura antiga continua valendo
     extra = {"reconferir": reconferir} if reconferir is not None else {}
+    if vaga_reservada:
+        extra["vaga_reservada"] = True
     falha_suite = False
     if selecionado and caminho_falha.exists():
         dados_falha = _ler_json(caminho_falha)
@@ -3745,7 +3750,8 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
 def _rodar_checks_completos(
         sha: str, topo: str, arquivos: list[str] | None,
         abortar: Callable[[], bool] | None = None,
-        reconferir: Callable[[], str] | None = None) -> tuple[bool, str]:
+        reconferir: Callable[[], str] | None = None,
+        vaga_reservada: bool = False) -> tuple[bool, str]:
     """Caminho completo de `rodar_checks` (sem seleção de testes).
 
     `arquivos` já vem do diff base..sha calculado por quem chama;
@@ -3799,7 +3805,7 @@ def _rodar_checks_completos(
         with worktree_checks(sha, topo) as tmp:
             pulos: list[str] = []
             inicio_trava = time.monotonic()
-            with trava_checks(cede=abortar is not None) as livre:
+            with (nullcontext(True) if vaga_reservada else trava_checks(cede=abortar is not None)) as livre:
                 interrompido = _reconferir_apos_espera(inicio_trava,
                                                        reconferir)
                 if interrompido != "vale":
@@ -3847,7 +3853,7 @@ def _rodar_checks_completos(
         if arvore:
             _gravar_deteccao(arvore, checks)
         inicio_trava = time.monotonic()
-        with trava_checks(cede=abortar is not None) as livre:
+        with (nullcontext(True) if vaga_reservada else trava_checks(cede=abortar is not None)) as livre:
             interrompido = _reconferir_apos_espera(inicio_trava, reconferir)
             if interrompido != "vale":
                 _fechar_pulos(pulos)
@@ -3867,7 +3873,7 @@ def _rodar_checks_completos(
 
 
 def rodar_checks_rapidos(sha: str, topo: str,
-                         base: str) -> tuple[bool, str]:
+                         base: str, vaga_reservada: bool = False) -> tuple[bool, str]:
     """Roda só o check rápido de `sha` (filtro antes da IA ou do completo).
 
     Usa `git diff --name-only --diff-filter=d base sha`, os comandos de
@@ -3924,7 +3930,7 @@ def rodar_checks_rapidos(sha: str, topo: str,
             return True, ""
         with worktree_checks(sha, topo) as tmp:
             pulos: list[str] = []
-            with trava_vaga_checks(TEMPO_ESPERA_CHECK_RAPIDO) as livre:
+            with (nullcontext(True) if vaga_reservada else trava_vaga_checks(TEMPO_ESPERA_CHECK_RAPIDO)) as livre:
                 if not livre:
                     log("check rápido pulado: lock ocupado")
                     ok, rel = True, ""
@@ -3969,7 +3975,7 @@ def rodar_checks_rapidos(sha: str, topo: str,
             log("check rápido: nada aplicável")
             _fechar_pulos(pulos)
             return True, ""
-        with trava_vaga_checks(TEMPO_ESPERA_CHECK_RAPIDO) as livre:
+        with (nullcontext(True) if vaga_reservada else trava_vaga_checks(TEMPO_ESPERA_CHECK_RAPIDO)) as livre:
             if not livre:
                 log("check rápido pulado: lock ocupado")
                 ok, rel = True, ""
@@ -4808,12 +4814,38 @@ def caminho_correcao_push(novos: list[str], local_sha: str, relatorio: str,
                                  ref_ok)
 
 
+def _precisa_vaga(sha: str, topo: str, base: str) -> bool:
+    """Reserva antecipada só para checks finais que cobrem o intervalo."""
+    manuais = [c for linha in cfg_todos("check")
+               if (c := _parse_check_manual(linha)) is not None]
+    if not manuais and not _auto_check_ativo(topo):
+        return False
+    # espelha rodar_checks: a falha registrada só força o completo na
+    # seleção; sem ela, semCheck e cache completo dispensam a vaga
+    falha = (check_final_selecionado(topo)
+             and (base_dir() / "suite-falhou.json").exists())
+    if not falha and (_so_sem_check(base, sha, topo)
+                      or suite_completa_em_cache(sha, topo, base)):
+        return False
+    diff = git(["diff", "--name-only", "--no-renames", base, sha], cwd=topo)
+    if diff.returncode:
+        return True
+    arquivos = [a.strip() for a in diff.stdout.splitlines() if a.strip()]
+    if falha:
+        arquivos = _arquivos_com_falha(sha, topo, arquivos)
+    if not manuais:
+        with worktree_checks(sha, topo) as tmp:
+            manuais = detectar_checks(tmp, topo, [])
+    return any(arquivos is None or _check_cobre(c[0], arquivos) for c in manuais)
+
+
 def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
                       ja_aprovados: list[str] | None = None,
                       remote: str | None = None,
                       remote_ref: str | None = None,
                       local_ref: str | None = None,
-                      remote_sha: str | None = None) -> int:
+                      remote_sha: str | None = None,
+                      restantes: list[tuple] | None = None) -> int:
     """Revisa o diff final dos commits novos do push de uma vez; 0 aprova, 1 bloqueia.
 
     O revisor vê o diff base..ponta (o que vai para produção), não os patches
@@ -4822,6 +4854,13 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
     Correção feita pelo GLM ou pelo Muse só é aprovada por revisor independente:
     com o mesmo modelo (ou rodapé ausente) o push é barrado sem marcar nada.
     """
+    with ExitStack() as reserva:
+        return _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
+                                  remote, remote_ref, local_ref, remote_sha, restantes)
+
+
+def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
+                       remote, remote_ref, local_ref, remote_sha, restantes):
     base = pai1_ou_vazio(novos[0])
     if gitleaks_intervalo(base, local_sha, topo) != 0:
         return 1
@@ -4881,8 +4920,13 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
     def _reconferir() -> str:
         if not remote or not remote_ref:
             return "vale"
-        return _reconferir_push_ref(local_sha, remote, remote_ref, topo,
-                                    remote_sha)
+        atual = _reconferir_push_ref(local_sha, remote, remote_ref, topo,
+                                      remote_sha)
+        if restantes and atual in ("vale", PUSH_JA_NO_REMOTO):
+            codigo, restantes[:] = _reconferir_refs_push(restantes, remote)
+            if codigo == 1:
+                return PUSH_OBSOLETO
+        return atual
 
     reconferir = _reconferir if (remote and remote_ref) else None
 
@@ -4918,7 +4962,23 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
             except Exception as exc:
                 log(f"qa: não disparado: {exc}")
             return 0
-        ok_rapido, relatorio_rapido = rodar_checks_rapidos(local_sha, topo, base)
+        # Uma só espera para o rápido, a IA e o final, inclusive por grupos.
+        vaga = {}
+        if reconferir and _precisa_vaga(local_sha, topo, base):
+            inicio_trava = time.monotonic()
+            livre = reserva.enter_context(trava_checks())
+            parado = _tratar_reconferencia(
+                _reconferir_apos_espera(inicio_trava, reconferir))
+            if parado is not None:
+                return parado
+            if livre:
+                vaga["vaga_reservada"] = True
+            else:
+                # reserva é otimização: sem vaga no prazo, segue o fluxo
+                # sem reserva (o check final espera e decide por conta própria)
+                reserva.close()
+                log("reserva antecipada da vaga esgotou; seguindo sem reserva")
+        ok_rapido, relatorio_rapido = rodar_checks_rapidos(local_sha, topo, base, **vaga)
         if not ok_rapido:
             return _bloquear_check(relatorio_rapido)
     else:
@@ -4970,7 +5030,8 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
             if ia_primeiro:
                 # um completo só, na ponta do push, como na ordem antiga
                 ok_check, relatorio_check = rodar_checks(
-                    local_sha, topo, base=base, reconferir=reconferir)
+                    local_sha, topo, base=base, reconferir=reconferir, **vaga)
+                reserva.close()
                 if not ok_check:
                     parado = _tratar_reconferencia(relatorio_check)
                     if parado is not None:
@@ -5043,7 +5104,7 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
     if veredito == "APROVADO" and ia_primeiro:
         ok_check, relatorio_check = rodar_checks(
             local_sha, topo, base=base, so_herdados=not novos_ia,
-            reconferir=reconferir)
+            reconferir=reconferir, **vaga)
         if not ok_check:
             parado = _tratar_reconferencia(relatorio_check)
             if parado is not None:
@@ -5051,6 +5112,7 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
             if check_ocupado(relatorio_check):
                 return _bloquear_ocupado(relatorio_check)
             veredito, saida, familias = "REPROVADO", relatorio_check, set()
+    reserva.close()
     if veredito == "APROVADO":
         if autorrevisao(novos, familias):
             print("revisor: correção feita pelo GLM/Muse precisa de revisor "
@@ -5197,7 +5259,9 @@ def _disparar_qa_aprovados(completos: list[str], local_sha: str, topo: str,
 def revisar_refs(refs: list[tuple], remote: str) -> int:
     """Revisa os commits pendentes de cada ref; 0 libera o push, 1 bloqueia."""
     topo = toplevel()
-    for item in refs:
+    restantes = list(refs)
+    while restantes:
+        item = restantes.pop(0)
         local_sha, remote_sha = item[0], item[1]
         remote_ref = item[2] if len(item) > 2 else None
         local_ref = item[3] if len(item) > 3 else None
@@ -5210,7 +5274,7 @@ def revisar_refs(refs: list[tuple], remote: str) -> int:
             continue
         if revisar_intervalo(novos, local_sha, topo, ja_aprovados,
                              remote, remote_ref, local_ref,
-                             remote_sha=remote_sha) != 0:
+                             remote_sha=remote_sha, restantes=restantes) != 0:
             return 1
     return 0
 
@@ -7016,6 +7080,7 @@ def _reconferir_push_ref(local_sha: str, remote: str, remote_ref: str,
     if resultado == "ja_no_remoto":
         log(f"push {sha7(local_sha)} já está no remoto {remote} "
             f"{remote_ref}; sem revisar")
+        _gravar_resultado_push(PUSH_JA_NO_REMOTO)
         return PUSH_JA_NO_REMOTO
     if resultado == "obsoleto":
         remoto = _ULTIMO_REMOTO_SHA.get()
@@ -7212,7 +7277,14 @@ def cmd_retentar_push(sha_curto: str) -> int:
                 # recusa ("failed to push some refs") vai ao stderr:
                 # procurar o marcador na junção dos dois
                 fim_txt = (p.stdout + "\n" + p.stderr).strip() or "sem detalhes"
-                if resultado_hook == PUSH_OBSOLETO:
+                if (resultado_hook == PUSH_JA_NO_REMOTO
+                        and push_ainda_vale(sha, remote, remote_ref, topo) == "ja_no_remoto"):
+                    log(f"retentar-push {sha7(sha)}: publicação confirmada após recusa")
+                    return 0
+                if (resultado_hook == PUSH_OBSOLETO
+                        or (not resultado_hook
+                            and "- [ALTA] check — comando " not in fim_txt
+                            and PUSH_OBSOLETO in fim_txt.splitlines())):
                     notificar(
                         "Push ficou obsoleto",
                         f"{sha7(sha)}: {remote} {remote_ref} andou e este "
