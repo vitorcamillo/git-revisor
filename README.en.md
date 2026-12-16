@@ -150,6 +150,7 @@ git config revisor.autopush true
 - Pre-push also blocks sending when `gitleaks` finds a possible secret in the push history.
 - Acceptance criteria: an `Aceite:` section in the commit message body (header alone on its line, items `1.`, `1)`, `-` or `*`, a blank line ends it) is handed to the AI reviewer. A criterion not met by the diff fails the push, and the report shows `ACEITE: met/total`. Limits: a low-risk-only change does not go through the AI, and in a diff split into several parts a final check verifies in the repository the criteria that no part failed.
 - Commits too large for automatic review require manual review. Run `git revisor status` to see the state and the available reports.
+- A push that waits more than 30 s for the review or check lock rechecks the remote before reviewing or running checks: a commit already on the remote (equal or ancestor) goes through without checks; a remote that moved and made the push non-fast-forward prints `PUSH_OBSOLETO` and blocks without saving a rejection report or dispatching a fix; `PUSH_SUBSTITUIDO` means the retry branch moved and the next push covers it. `retentar-push` recognizes these markers, and `git revisor status` lists the check-lock queue (position, pid, wait time, repository, and whether it is waiting for the lock or running checks).
 
 ## Client QA
 

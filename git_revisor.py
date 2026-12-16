@@ -474,6 +474,11 @@ CHECK_CEDIDO = "check interrompido: push esperando"
 # impresso pelo hook quando o push é segurado por lock/infra (retentável);
 # retentar-push reconhece uma retentativa segurada DE NOVO por esse texto
 MARCADOR_PUSH_SEGURADO = "push segurado: os testes não puderam rodar agora"
+# impressos pela reconferência do remoto depois de espera longa no hook
+PUSH_OBSOLETO = "push obsoleto: remoto andou; faça rebase e envie de novo"
+PUSH_SUBSTITUIDO = "push substituído: branch andou; o próximo push cobre"
+# marcador interno: o commit já está publicado no remoto
+PUSH_JA_NO_REMOTO = "push já está no remoto; sem revisar"
 # impresso só quando o retentar-push foi agendado de fato (quem automatiza o
 # push, como o guardião do JARVIS, distingue "segurado e agendado" por ele)
 MARCADOR_RETENTATIVA_AGENDADA = "vou tentar de novo sozinho"
@@ -3246,8 +3251,9 @@ def _toca_codigo(prefixo: str, arquivos: list[str]) -> bool:
     return False
 
 
-def _rodar_checks_selecionados(sha: str, topo: str,
-                               arquivos: list[str]) -> tuple[bool, str]:
+def _rodar_checks_selecionados(
+        sha: str, topo: str, arquivos: list[str],
+        reconferir: Callable[[], str] | None = None) -> tuple[bool, str]:
     """Check final com seleção de testes (`revisor.checkFinal=selecionado`).
 
     Mesma origem de checks que `rodar_checks` (manuais de `revisor.check`,
@@ -3329,7 +3335,12 @@ def _rodar_checks_selecionados(sha: str, topo: str,
                     "rodando completo")
                 efetivo = lista
             comandos.append((prefixo, efetivo, cwd_rel, eh_manual))
+        inicio_trava = time.monotonic()
         with trava_checks() as livre:
+            interrompido = _reconferir_apos_espera(inicio_trava, reconferir)
+            if interrompido != "vale":
+                _fechar_pulos(pulos)
+                return False, interrompido
             if not livre:
                 ok, rel = False, (f"{CHECK_OCUPADO} por mais de "
                                   f"{espera_checks() / 60:g} min")
@@ -3605,10 +3616,19 @@ def _apagar_falha_ancestral(sha: str, topo: str) -> None:
             pass
 
 
+def _reconferir_apos_espera(inicio: float,
+                            reconferir: Callable[[], str] | None) -> str:
+    """Reconfere o push se a espera pelo lock passou de 30 s."""
+    if reconferir is None or time.monotonic() - inicio <= 30:
+        return "vale"
+    return reconferir()
+
+
 def rodar_checks(sha: str, topo: str, base: str | None = None,
                  forcar_completo: bool = False,
                  abortar: Callable[[], bool] | None = None,
-                 so_herdados: bool = False) -> tuple[bool, str]:
+                 so_herdados: bool = False,
+                 reconferir: Callable[[], str] | None = None) -> tuple[bool, str]:
     """Roda os checks num worktree temporário de `sha`.
 
     `so_herdados` (push em que todo commit herdou aprovação por patch: o
@@ -3655,6 +3675,9 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
                 if linha.strip()]
     caminho_falha = base_dir() / "suite-falhou.json"
     selecionado = check_final_selecionado(topo) and not forcar_completo
+    # só repassa a reconferência quando existe: quem substitui estas funções
+    # (testes, extensões) com a assinatura antiga continua valendo
+    extra = {"reconferir": reconferir} if reconferir is not None else {}
     falha_suite = False
     if selecionado and caminho_falha.exists():
         dados_falha = _ler_json(caminho_falha)
@@ -3685,19 +3708,22 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
         if so_herdados:
             log("check final: push só com aprovação reaproveitada; "
                 "selecionado, completo em fundo")
-            return _rodar_checks_selecionados(sha, topo, arquivos)
+            return _rodar_checks_selecionados(sha, topo, arquivos,
+                                              **extra)
         if any(_forca_completo(a) for a in arquivos):
             log("check final: arquivo de build/config alterado; "
                 "rodando completo")
         else:
-            return _rodar_checks_selecionados(sha, topo, arquivos)
+            return _rodar_checks_selecionados(sha, topo, arquivos,
+                                              **extra)
     # caminho completo: a falha registrada pode cobrir arquivos fora do
     # diff base..sha (vale também para a suíte em fundo forçada) — sem a
     # união, o filtro de cobertura pularia o check que falhou
     arquivos_check: list[str] | None = arquivos
     if caminho_falha.exists():
         arquivos_check = _arquivos_com_falha(sha, topo, arquivos)
-    ok, rel = _rodar_checks_completos(sha, topo, arquivos_check, abortar)
+    ok, rel = _rodar_checks_completos(sha, topo, arquivos_check, abortar,
+                                      **extra)
     if ok and falha_suite:
         _apagar_suite_falhou()
     return ok, rel
@@ -3705,7 +3731,8 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
 
 def _rodar_checks_completos(
         sha: str, topo: str, arquivos: list[str] | None,
-        abortar: Callable[[], bool] | None = None) -> tuple[bool, str]:
+        abortar: Callable[[], bool] | None = None,
+        reconferir: Callable[[], str] | None = None) -> tuple[bool, str]:
     """Caminho completo de `rodar_checks` (sem seleção de testes).
 
     `arquivos` já vem do diff base..sha calculado por quem chama;
@@ -3758,7 +3785,13 @@ def _rodar_checks_completos(
             return True, ""
         with worktree_checks(sha, topo) as tmp:
             pulos: list[str] = []
+            inicio_trava = time.monotonic()
             with trava_checks(cede=abortar is not None) as livre:
+                interrompido = _reconferir_apos_espera(inicio_trava,
+                                                       reconferir)
+                if interrompido != "vale":
+                    _fechar_pulos(pulos)
+                    return False, interrompido
                 if not livre:
                     ok, rel = False, (f"{CHECK_OCUPADO} por mais de "
                                       f"{espera_checks() / 60:g} min")
@@ -3800,7 +3833,12 @@ def _rodar_checks_completos(
             return True, ""
         if arvore:
             _gravar_deteccao(arvore, checks)
+        inicio_trava = time.monotonic()
         with trava_checks(cede=abortar is not None) as livre:
+            interrompido = _reconferir_apos_espera(inicio_trava, reconferir)
+            if interrompido != "vale":
+                _fechar_pulos(pulos)
+                return False, interrompido
             if not livre:
                 ok, rel = False, (f"{CHECK_OCUPADO} por mais de "
                                   f"{espera_checks() / 60:g} min")
@@ -4761,7 +4799,8 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
                       ja_aprovados: list[str] | None = None,
                       remote: str | None = None,
                       remote_ref: str | None = None,
-                      local_ref: str | None = None) -> int:
+                      local_ref: str | None = None,
+                      remote_sha: str | None = None) -> int:
     """Revisa o diff final dos commits novos do push de uma vez; 0 aprova, 1 bloqueia.
 
     O revisor vê o diff base..ponta (o que vai para produção), não os patches
@@ -4826,12 +4865,31 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
             notificar("Push segurado", msg)
         return 1
 
+    def _reconferir() -> str:
+        if not remote or not remote_ref:
+            return "vale"
+        return _reconferir_push_ref(local_sha, remote, remote_ref, topo,
+                                    remote_sha)
+
+    reconferir = _reconferir if (remote and remote_ref) else None
+
+    def _tratar_reconferencia(motivo: str) -> int | None:
+        if motivo == PUSH_JA_NO_REMOTO:
+            return 0
+        if motivo.startswith((PUSH_OBSOLETO, PUSH_SUBSTITUIDO)):
+            return 1
+        return None
+
     ia_primeiro = ordem_revisao(topo) == "ia-primeiro"
     if ia_primeiro:
         risco, caminhos_alto = classificar_risco(base, local_sha)
         if risco == "baixo":
-            ok_check, relatorio_check = rodar_checks(local_sha, topo, base=base)
+            ok_check, relatorio_check = rodar_checks(
+                local_sha, topo, base=base, reconferir=reconferir)
             if not ok_check:
+                parado = _tratar_reconferencia(relatorio_check)
+                if parado is not None:
+                    return parado
                 if check_ocupado(relatorio_check):
                     return _bloquear_ocupado(relatorio_check)
                 return _bloquear_check(relatorio_check)
@@ -4852,8 +4910,12 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
             return _bloquear_check(relatorio_rapido)
     else:
         ok_check, relatorio_check = rodar_checks(
-            local_sha, topo, base=base, so_herdados=not novos_ia)
+            local_sha, topo, base=base, so_herdados=not novos_ia,
+            reconferir=reconferir)
         if not ok_check:
+            parado = _tratar_reconferencia(relatorio_check)
+            if parado is not None:
+                return parado
             if check_ocupado(relatorio_check):
                 return _bloquear_ocupado(relatorio_check)
             return _bloquear_check(relatorio_check)
@@ -4894,9 +4956,12 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
         if grupos is not None:
             if ia_primeiro:
                 # um completo só, na ponta do push, como na ordem antiga
-                ok_check, relatorio_check = rodar_checks(local_sha, topo,
-                                                         base=base)
+                ok_check, relatorio_check = rodar_checks(
+                    local_sha, topo, base=base, reconferir=reconferir)
                 if not ok_check:
+                    parado = _tratar_reconferencia(relatorio_check)
+                    if parado is not None:
+                        return parado
                     if check_ocupado(relatorio_check):
                         return _bloquear_ocupado(relatorio_check)
                     return _bloquear_check(relatorio_check)
@@ -4964,8 +5029,12 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
             return 0
     if veredito == "APROVADO" and ia_primeiro:
         ok_check, relatorio_check = rodar_checks(
-            local_sha, topo, base=base, so_herdados=not novos_ia)
+            local_sha, topo, base=base, so_herdados=not novos_ia,
+            reconferir=reconferir)
         if not ok_check:
+            parado = _tratar_reconferencia(relatorio_check)
+            if parado is not None:
+                return parado
             if check_ocupado(relatorio_check):
                 return _bloquear_ocupado(relatorio_check)
             veredito, saida, familias = "REPROVADO", relatorio_check, set()
@@ -5127,7 +5196,8 @@ def revisar_refs(refs: list[tuple], remote: str) -> int:
                                    remote_ref)
             continue
         if revisar_intervalo(novos, local_sha, topo, ja_aprovados,
-                             remote, remote_ref, local_ref) != 0:
+                             remote, remote_ref, local_ref,
+                             remote_sha=remote_sha) != 0:
             return 1
     return 0
 
@@ -5187,9 +5257,19 @@ def esperar_fila_e_revisar(refs: list[tuple], remote: str) -> int:
                   f"corrija com git revisor corrigir {sha7(reprovado)}")
             return 1
         print("revisor: aguardando revisão em andamento...")
+    inicio = time.monotonic()
     with trava(TEMPO_ESPERA_PUSH) as consegui:
+        esperou = time.monotonic() - inicio
         if consegui:
+            if esperou > 30:
+                codigo, refs = _reconferir_refs_push(refs, remote)
+                if codigo is not None:
+                    return codigo
             return revisar_refs(refs, remote)
+    if esperou > 30:
+        codigo, refs = _reconferir_refs_push(refs, remote)
+        if codigo is not None:
+            return codigo
     log("pre-push: revisão em andamento passou do limite; revisando sem o lock")
     print("revisor: revisão em andamento demorou demais; "
           "revisando os pendentes deste push agora")
@@ -6457,7 +6537,92 @@ def linhas_checks() -> list[str]:
             for prefixo, lista, _cwd in detectados]
 
 
-def linhas_retentar() -> list[str]:
+def _pids_com_vaga() -> set[int]:
+    """Pids que seguram alguma vaga do lock de checks (via /proc/locks)."""
+    donos: set[int] = set()
+    try:
+        inodes = set()
+        for caminho in arquivos_vagas_checks():
+            st = caminho.stat()
+            inodes.add((os.major(st.st_dev), os.minor(st.st_dev), st.st_ino))
+        texto = Path("/proc/locks").read_text(encoding="utf-8",
+                                              errors="ignore")
+    except (OSError, ValueError):
+        return donos
+    for linha in texto.splitlines():
+        partes = linha.split()
+        try:
+            indice = partes.index("FLOCK")
+        except ValueError:
+            continue
+        if len(partes) < indice + 5:
+            continue
+        try:
+            dono = int(partes[indice + 3])
+        except ValueError:
+            continue
+        campos = partes[indice + 4].split(":")
+        if len(campos) != 3:
+            continue
+        try:
+            chave = (int(campos[0], 16), int(campos[1], 16),
+                     int(campos[2]))
+        except ValueError:
+            continue
+        if chave in inodes:
+            donos.add(dono)
+    return donos
+
+
+def _formatar_espera_checks(segundos: float) -> str:
+    """Tempo de espera legível para a fila de checks."""
+    total = max(0, int(segundos))
+    if total >= 3600:
+        return f"{total // 3600}h{(total % 3600) // 60:02d}m"
+    if total >= 60:
+        return f"{total // 60}m{total % 60:02d}s"
+    return f"{total}s"
+
+
+def linhas_fila_checks() -> list[str]:
+    """Fichas vivas da fila do lock de checks em ordem de (desde, pid)."""
+    try:
+        pasta = pasta_fila_checks()
+        entradas = list(pasta.iterdir()) if pasta.exists() else []
+    except OSError:
+        entradas = []
+    vivas: list[tuple[tuple[float, int], Path]] = []
+    for arq in entradas:
+        chave = _ficha_viva(arq)
+        if chave is not None:
+            vivas.append((chave, arq))
+    vivas.sort(key=lambda item: item[0])
+    agora = time.time()
+    linhas = []
+    donos = _pids_com_vaga()
+
+    def _cwd(pid: int) -> str:
+        try:
+            return os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            return "?"
+
+    # quem ganha a vaga apaga a própria ficha: o dono do lock vem de
+    # /proc/locks, senão a fila mostraria só quem espera
+    na_fila = {pid for (_desde, pid), _arq in vivas}
+    for pid in sorted(donos - na_fila):
+        linhas.append(f"fila: rodando check pid {pid} em {_cwd(pid)}")
+    for posicao, ((desde, pid), _arq) in enumerate(vivas, 1):
+        estado = ("rodando check" if pid in donos
+                  else "esperando o lock")
+        cwd = _cwd(pid)
+        espera = _formatar_espera_checks(agora - desde)
+        linhas.append(f"fila: {posicao}º pid {pid} {estado} "
+                      f"(espera {espera}) em {cwd}")
+    return linhas
+
+
+def _linhas_retentar_pedidos() -> list[str]:
     """Pedidos pendentes de retentativa de push (pasta retentar-push/)."""
     try:
         pasta = base_dir() / "retentar-push"
@@ -6480,6 +6645,11 @@ def linhas_retentar() -> list[str]:
         linhas.append(f"retentar-push: {sha7(arq.stem)}{estado}"
                       + (f" desde {quando}" if quando else ""))
     return linhas
+
+
+def linhas_retentar() -> list[str]:
+    """Pedidos pendentes de retentativa e fichas vivas da fila de checks."""
+    return _linhas_retentar_pedidos() + linhas_fila_checks()
 
 
 def linhas_suite_fundo() -> list[str]:
@@ -6525,10 +6695,15 @@ def cmd_status(sha_curto: str | None) -> int:
         return 0
     for linha in linhas_status(15):
         print(linha)
-    retentar = linhas_retentar()
+    retentar = _linhas_retentar_pedidos()
     if retentar:
         print("--- retentativas de push pendentes ---")
         for linha in retentar:
+            print(linha)
+    fila = linhas_fila_checks()
+    if fila:
+        print("--- fila de checks ---")
+        for linha in fila:
             print(linha)
     suite = linhas_suite_fundo()
     if suite:
@@ -6733,6 +6908,139 @@ def ancestral(a: str, b: str, topo: str) -> bool | None:
     return None
 
 
+# último sha consultado no remoto por push_ainda_vale (para a mensagem de
+# obsoleto não precisar de um segundo ls-remote)
+_ULTIMO_REMOTO_SHA: ContextVar[str | None] = ContextVar(
+    "ultimo_remoto_sha", default=None)
+
+
+def push_ainda_vale(local_sha: str, remote: str, remote_ref: str,
+                    topo: str) -> str:
+    """Reconfere no remoto se o push de `local_sha` ainda faz sentido.
+
+    Devolve "vale" (fast-forward ou consulta incerta), "ja_no_remoto"
+    (igual ou ancestral do remoto), "obsoleto" (remoto não é ancestral do
+    local) ou "branch_andou" (retentativa cuja local_ref de
+    REVISOR_RETENTATIVA_ORIGEM não aponta mais para o sha). Consulta
+    incerta nunca descarta o push; ref inexistente no remoto vale.
+    """
+    _ULTIMO_REMOTO_SHA.set(None)
+    origem = os.environ.get("REVISOR_RETENTATIVA_ORIGEM", "")
+    if origem:
+        pedido_sha, sep, local_ref = origem.partition(":")
+        if sep and pedido_sha and local_ref:
+            try:
+                p = git(["rev-parse", "-q", "--verify",
+                         f"{local_ref}^{{commit}}"], cwd=topo)
+            except (subprocess.TimeoutExpired, OSError):
+                return "vale"
+            if p.returncode != 0 or p.stdout.strip() != pedido_sha:
+                return "branch_andou"
+    try:
+        remoto_sha = sha_remoto(remote, remote_ref, topo)
+    except (subprocess.TimeoutExpired, OSError):
+        return "vale"
+    if not remoto_sha:
+        return "vale"
+    _ULTIMO_REMOTO_SHA.set(remoto_sha)
+    if remoto_sha == local_sha:
+        return "ja_no_remoto"
+    try:
+        local_ancestral = ancestral(local_sha, remoto_sha, topo)
+    except (subprocess.TimeoutExpired, OSError):
+        return "vale"
+    if local_ancestral is None:
+        return "vale"
+    if local_ancestral:
+        return "ja_no_remoto"
+    try:
+        remoto_ancestral = ancestral(remoto_sha, local_sha, topo)
+    except (subprocess.TimeoutExpired, OSError):
+        return "vale"
+    if remoto_ancestral is None:
+        return "vale"
+    if remoto_ancestral:
+        return "vale"
+    return "obsoleto"
+
+
+def _reconferir_push_ref(local_sha: str, remote: str, remote_ref: str,
+                         topo: str, remote_sha: str | None) -> str:
+    """Interpreta `push_ainda_vale` e anuncia o resultado; devolve o marcador.
+
+    Devolve "vale" para seguir, ou um dos marcadores de saída. Um push que
+    já era não fast-forward no início (forçado) não é barrado.
+    """
+    resultado = push_ainda_vale(local_sha, remote, remote_ref, topo)
+    if resultado == "obsoleto" and remote_sha is not None:
+        try:
+            ancestral_inicio = ancestral(remote_sha, local_sha, topo)
+        except (subprocess.TimeoutExpired, OSError):
+            ancestral_inicio = None
+        forcado = (ZEROS.match(remote_sha or "")
+                   or ancestral_inicio is not True)
+        if forcado:
+            log(f"push {sha7(local_sha)}: era não fast-forward no início; "
+                "reconferência não barra (push forçado)")
+            return "vale"
+    if resultado == "vale":
+        return "vale"
+    if resultado == "ja_no_remoto":
+        log(f"push {sha7(local_sha)} já está no remoto {remote} "
+            f"{remote_ref}; sem revisar")
+        return PUSH_JA_NO_REMOTO
+    if resultado == "obsoleto":
+        remoto = _ULTIMO_REMOTO_SHA.get()
+        if not remoto:
+            try:
+                remoto = sha_remoto(remote, remote_ref, topo)
+            except (subprocess.TimeoutExpired, OSError):
+                remoto = None
+        alvo = sha7(remoto) if remoto else "?"
+        print(f"push obsoleto: {remote} {remote_ref} andou para {alvo}; "
+              "faça rebase e envie de novo")
+        print(PUSH_OBSOLETO)
+        log(f"push obsoleto: {remote} {remote_ref} andou para {alvo}; "
+            "sem revisar")
+        return PUSH_OBSOLETO
+    if resultado == "branch_andou":
+        log("branch andou; o próximo push cobre")
+        print(PUSH_SUBSTITUIDO)
+        return PUSH_SUBSTITUIDO
+    return "vale"
+
+
+def _reconferir_refs_push(refs: list[tuple],
+                          remote: str) -> tuple[int | None, list[tuple]]:
+    """Reconfere cada ref do push; devolve (código final, refs restantes).
+
+    Refs já publicadas saem da revisão; as demais seguem. Qualquer ref
+    obsoleta ou substituída interrompe o push (1).
+    """
+    try:
+        topo = toplevel()
+    except RuntimeError:
+        return None, refs
+    restantes: list[tuple] = []
+    for item in refs:
+        local_sha, remote_sha = item[0], item[1]
+        remote_ref = item[2] if len(item) > 2 else None
+        if not remote_ref:
+            restantes.append(item)
+            continue
+        marcador = _reconferir_push_ref(local_sha, remote, remote_ref,
+                                        topo, remote_sha)
+        if marcador == "vale":
+            restantes.append(item)
+        elif marcador == PUSH_JA_NO_REMOTO:
+            continue
+        else:
+            return 1, []
+    if not restantes:
+        return 0, []
+    return None, restantes
+
+
 def cmd_retentar_push(sha_curto: str) -> int:
     """Subcomando retentar-push: espera a máquina liberar e envia o push segurado.
 
@@ -6863,6 +7171,15 @@ def cmd_retentar_push(sha_curto: str) -> int:
                 # recusa ("failed to push some refs") vai ao stderr:
                 # procurar o marcador na junção dos dois
                 fim_txt = (p.stdout + "\n" + p.stderr).strip() or "sem detalhes"
+                if PUSH_OBSOLETO in fim_txt:
+                    notificar(
+                        "Push ficou obsoleto",
+                        f"{sha7(sha)}: {remote} {remote_ref} andou e este "
+                        "commit não é mais fast-forward; sem retentativa")
+                    return 1
+                if PUSH_SUBSTITUIDO in fim_txt:
+                    log("retentar-push: branch andou; o próximo push cobre")
+                    return 0
                 if MARCADOR_PUSH_SEGURADO in fim_txt:
                     # o hook segurou a retentativa DE NOVO (lock/infra):
                     # esperar e voltar, dentro do mesmo prazo e até o teto
