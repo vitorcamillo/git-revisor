@@ -641,13 +641,22 @@ def test_qa_em_fundo_nasce_sem_as_variaveis_do_push(
     fonte = inspect.getsource(mod.disparar_qa)
     assert "env_fundo()" in fonte and "**os.environ" not in fonte
 
-@pytest.mark.parametrize("caso", ["obsoleto", "publicado", "branch", "criacao", "segunda"])
+@pytest.mark.parametrize("caso", ["obsoleto", "publicado", "branch", "criacao", "segunda", "falha"])
 def test_ia_primeiro_reconfere_antes_do_rapido(
         repo, remoto, monkeypatch, caso, capsys):
+    if caso == "falha":
+        anterior = _commit(repo, {"api/a.py": "x = 1"}, "feat: api")
+        _commit(repo, {"api/a.py": "x = 2"}, "fix: api")
     base, local = _base_e_local(repo)
     fora = _remoto_fora_da_linha(repo, base)
     _git(repo, "config", "--unset", "revisor.ordem")
     _git(repo, "config", "revisor.check", "true")
+    if caso == "falha":
+        _git(repo, "config", "revisor.check", "@api true")
+        _git(repo, "config", "revisor.cacheChecks", "true")
+        mod.base_dir().mkdir(parents=True, exist_ok=True)
+        (mod.base_dir() / "suite-falhou.json").write_text(
+            json.dumps({"sha": base, "base": anterior}))
     _mocks_push(monkeypatch)
     for nome in ("rodar_checks_rapidos", "rodar_checks", "revisar_diff"):
         monkeypatch.setattr(mod, nome, _proibido(nome))
@@ -771,3 +780,96 @@ def test_suite_em_cache_dispensa_reserva(repo, remoto, monkeypatch,
         _git(repo, "config", "revisor.checkFinal", "selecionado")
     monkeypatch.setattr(mod, "suite_completa_em_cache", lambda *a: True)
     assert mod._precisa_vaga(local, str(repo), base) is False
+    if selecionado:
+        monkeypatch.setattr(mod, "trava_checks", _proibido("vaga"))
+        assert mod.rodar_checks(local, str(repo), base=base) == (True, "")
+
+
+def test_falha_de_outra_branch_nao_reserva(repo, remoto):
+    base, local = _base_e_local(repo)
+    _git(repo, "checkout", "-q", "-b", "outra", base)
+    fora = _commit(repo, {"api/a.py": "x = 1"}, "feat: outra")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "config", "revisor.checkFinal", "selecionado")
+    _git(repo, "config", "revisor.check", "@api true")
+    mod.base_dir().mkdir(parents=True, exist_ok=True)
+    (mod.base_dir() / "suite-falhou.json").write_text(json.dumps({"sha": fora, "base": fora}))
+    assert not mod._precisa_vaga(local, str(repo), base)
+
+
+def test_falha_com_cobertura_em_cache_dispensa_reserva(repo, remoto):
+    anterior = _commit(repo, {"api/a.py": "x = 1"}, "feat: api")
+    base = _commit(repo, {"api/a.py": "x = 2"}, "fix: api")
+    local = _commit(repo, {"web/a.js": "x = 1"}, "feat: web")
+    _git(repo, "config", "revisor.check", "@api true")
+    _git(repo, "config", "revisor.cacheChecks", "true")
+    mod.base_dir().mkdir(parents=True, exist_ok=True)
+    (mod.base_dir() / "suite-falhou.json").write_text(
+        json.dumps({"sha": base, "base": anterior}))
+    assert mod._precisa_vaga(local, str(repo), base)
+    assert mod.rodar_checks(local, str(repo), base=base) == (True, "")
+    assert (mod.base_dir() / "suite-falhou.json").exists()
+    assert not mod._precisa_vaga(local, str(repo), base)
+
+
+def test_cache_de_api_nao_oculta_npm_ausente_em_web(repo, monkeypatch):
+    inicial = _commit(repo, {"web/a.js": "x = 1"}, "feat: web")
+    base = _commit(repo, {"web/a.js": "x = 2"}, "fix: web")
+    local = _commit(repo, {"api/a.py": "x = 1"}, "feat: api")
+    _git(repo, "config", "revisor.cacheChecks", "true")
+    _git(repo, "config", "revisor.checkFinal", "selecionado")
+    monkeypatch.setattr(mod, "_auto_check_ativo", lambda topo: True)
+
+    def detectar(tmp, topo, pulos, ausentes):
+        ausentes.append(("web", "npm ausente"))
+        return [("api", ["true"], "api")]
+
+    monkeypatch.setattr(mod, "detectar_checks", detectar)
+    assert mod.rodar_checks(local, str(repo), base=base,
+                            forcar_completo=True) == (True, "")
+    ok, rel = mod.rodar_checks(local, str(repo), base=inicial)
+    assert not ok and mod.CHECK_SEM_FERRAMENTA in rel
+
+
+def test_deteccao_com_ferramenta_ausente_so_invalida_o_que_cobre(
+        repo, remoto, monkeypatch):
+    """Ausente em web não derruba o cache de api; cobrindo web, sem cache."""
+    arvore = "f" * 40
+    mod._gravar_deteccao(arvore, [("api", ["true"], "api", False)], ["web"])
+    monkeypatch.setattr(mod, "caminho_cache_check",
+                        lambda *a: Path(str(repo / ".git" / "HEAD")))
+    assert mod._deteccao_toda_em_cache(arvore, ["api/a.py"]) is True
+    assert mod._deteccao_toda_em_cache(arvore, ["web/b.js"]) is False
+
+
+def test_cobertura_desconhecida_consulta_todos_os_manuais(
+        repo, remoto, monkeypatch):
+    """Diff da falha indisponível: com todos os manuais em cache, sem vaga."""
+    base, local = _base_e_local(repo)
+    _git(repo, "config", "revisor.check", "true")
+    (mod.base_dir()).mkdir(parents=True, exist_ok=True)
+    (mod.base_dir() / "suite-falhou.json").write_text(
+        json.dumps({"sha": base}), encoding="utf-8")
+    monkeypatch.setattr(mod, "_arquivos_com_falha", lambda *a: None)
+    chamadas = []
+
+    def cache(sha, topo, b, arquivos=None, todos=False):
+        chamadas.append(todos)
+        return todos
+
+    monkeypatch.setattr(mod, "suite_completa_em_cache", cache)
+    assert mod._precisa_vaga(local, str(repo), base) is False
+    assert True in chamadas
+
+
+@pytest.mark.parametrize("valor,mostra", [("false", False), ("true", True)])
+def test_notificar_desligado_fica_so_no_log(repo, monkeypatch, valor, mostra):
+    """revisor.notificar=false não chama notify-send; o log registra."""
+    _git(repo, "config", "revisor.notificar", valor)
+    monkeypatch.setenv("DISPLAY", ":0")
+    chamou = []
+    monkeypatch.setattr(mod.shutil, "which", lambda n: chamou.append(n))
+    mod.notificar("titulo", "mensagem")
+    assert bool(chamou) is mostra
+    assert "titulo: mensagem" in (mod.base_dir() / "log.txt").read_text(
+        encoding="utf-8")

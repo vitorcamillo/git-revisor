@@ -443,6 +443,11 @@ def notificar(titulo: str, msg: str) -> None:
     except Exception:
         repo = "git"
     log(f"{titulo}: {msg}")
+    try:  # revisor.notificar=false: só o log, sem notificação desktop
+        if cfg("notificar", "true").lower() in ("false", "0", "no", "off"):
+            return
+    except Exception:
+        pass
     if not (shutil.which("notify-send")
             and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))):
         return
@@ -2597,14 +2602,20 @@ def _gravar_check_ok(caminho: Path, comando_str: str, dur: float) -> None:
 
 def _gravar_deteccao(
         arvore: str,
-        checks: list[tuple[str, list[str], str, bool]]) -> None:
-    """Guarda os checks detectados da árvore como [[prefixo, cmd, cwd], ...]."""
+        checks: list[tuple[str, list[str], str, bool]],
+        ausentes: list[str] | None = None) -> None:
+    """Guarda os checks detectados e os prefixos com ferramenta ausente.
+
+    Versão 2: {"checks": [[prefixo, cmd, cwd], ...], "ausentes": [...]};
+    o cache só vale para intervalo que nenhum prefixo ausente cobre.
+    """
     try:
         pasta = base_dir() / "deteccao"
         pasta.mkdir(parents=True, exist_ok=True)
-        itens = [[c[0], c[1], c[2]] for c in checks]
-        (pasta / f"{arvore}.json").write_text(
-            json.dumps(itens, ensure_ascii=False) + "\n", encoding="utf-8")
+        dados = {"checks": [[c[0], c[1], c[2]] for c in checks],
+                 "ausentes": list(ausentes or [])}
+        (pasta / f"{arvore}.v2.json").write_text(
+            json.dumps(dados, ensure_ascii=False) + "\n", encoding="utf-8")
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         log(f"deteccao não gravada: {exc}")
 
@@ -2612,12 +2623,19 @@ def _gravar_deteccao(
 def _deteccao_toda_em_cache(arvore: str, arquivos: list[str]) -> bool:
     """True se os checks detectados que cobrem os arquivos passaram."""
     try:
-        caminho = base_dir() / "deteccao" / f"{arvore}.json"
-        itens = json.loads(caminho.read_text(encoding="utf-8"))
+        caminho = base_dir() / "deteccao" / f"{arvore}.v2.json"
+        dados = json.loads(caminho.read_text(encoding="utf-8"))
     except (OSError, ValueError, RuntimeError):
         return False
-    if not isinstance(itens, list):
+    if not isinstance(dados, dict):
         return False
+    itens, ausentes = dados.get("checks"), dados.get("ausentes")
+    if not isinstance(itens, list) or not isinstance(ausentes, list):
+        return False
+    for prefixo in ausentes:
+        # ferramenta ausente cobrindo o intervalo: o check final segura
+        if not isinstance(prefixo, str) or _check_cobre(prefixo, arquivos):
+            return False
     validos = []
     for item in itens:
         if (not isinstance(item, list) or len(item) < 3
@@ -3373,7 +3391,9 @@ def _rodar_checks_selecionados(
 
 # ------------------------------------------------- suíte completa em fundo
 
-def suite_completa_em_cache(sha: str, topo: str, base: str) -> bool:
+def suite_completa_em_cache(sha: str, topo: str, base: str,
+                            arquivos: list[str] | None = None,
+                            todos: bool = False) -> bool:
     """True se os checks completos da árvore de `sha` já passaram.
 
     Monta os mesmos checks que `rodar_checks` rodaria no caminho completo
@@ -3384,10 +3404,11 @@ def suite_completa_em_cache(sha: str, topo: str, base: str) -> bool:
     """
     if not cache_checks_ativo(topo):
         return False
-    p = git(["diff", "--name-only", "--no-renames", base, sha], cwd=topo)
-    if p.returncode != 0:
-        return False
-    arquivos = [l.strip() for l in p.stdout.splitlines() if l.strip()]
+    if arquivos is None and not todos:
+        p = git(["diff", "--name-only", "--no-renames", base, sha], cwd=topo)
+        if p.returncode != 0:
+            return False
+        arquivos = [l.strip() for l in p.stdout.splitlines() if l.strip()]
     p = git(["config", "--get-all", "revisor.check"], cwd=topo)
     brutos = ([l.strip() for l in p.stdout.splitlines() if l.strip()]
               if p.returncode == 0 else [])
@@ -3401,7 +3422,9 @@ def suite_completa_em_cache(sha: str, topo: str, base: str) -> bool:
     except RuntimeError:
         return False
     if manuais:
-        filtrados = [c for c in manuais if _check_cobre(c[0], arquivos)]
+        # todos=True: cobertura desconhecida (diff da falha indisponível)
+        filtrados = [c for c in manuais
+                     if todos or _check_cobre(c[0], arquivos)]
         if not filtrados:
             return True
         return all(caminho_cache_check(
@@ -3409,6 +3432,8 @@ def suite_completa_em_cache(sha: str, topo: str, base: str) -> bool:
             for c in filtrados)
     if not _auto_check_ativo(topo):
         return True
+    if todos or arquivos is None:
+        return False
     return _deteccao_toda_em_cache(arvore, arquivos)
 
 
@@ -3639,6 +3664,25 @@ def _reconferir_apos_espera(inicio: float,
     return reconferir()
 
 
+def _falha_ancestral(sha: str, topo: str) -> tuple[str | None, bool]:
+    caminho_falha = base_dir() / "suite-falhou.json"
+    dados_falha = _ler_json(caminho_falha)
+    sha_falha = (dados_falha.get("sha")
+                 if isinstance(dados_falha, dict)
+                 and isinstance(dados_falha.get("sha"), str) else None)
+    ancestral = (isinstance(sha_falha, str)
+                 and git(["merge-base", "--is-ancestor", sha_falha, sha],
+                         cwd=topo).returncode == 0)
+    return sha_falha, ancestral
+
+
+def _arquivos_check_completo(sha: str, topo: str,
+                              arquivos: list[str]) -> list[str] | None:
+    if (base_dir() / "suite-falhou.json").exists():
+        return _arquivos_com_falha(sha, topo, arquivos)
+    return arquivos
+
+
 def rodar_checks(sha: str, topo: str, base: str | None = None,
                  forcar_completo: bool = False,
                  abortar: Callable[[], bool] | None = None,
@@ -3698,13 +3742,7 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
         extra["vaga_reservada"] = True
     falha_suite = False
     if selecionado and caminho_falha.exists():
-        dados_falha = _ler_json(caminho_falha)
-        sha_falha = (dados_falha.get("sha")
-                     if isinstance(dados_falha, dict)
-                     and isinstance(dados_falha.get("sha"), str) else None)
-        ancestral = (isinstance(sha_falha, str)
-                     and git(["merge-base", "--is-ancestor", sha_falha, sha],
-                             cwd=topo).returncode == 0)
+        sha_falha, ancestral = _falha_ancestral(sha, topo)
         if ancestral:
             log(f"check final: suíte completa falhou em {sha7(sha_falha)}; "
                 "rodando completo até ficar verde")
@@ -3723,6 +3761,8 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
         log("check: diff só com arquivos de revisor.semCheck; nada a rodar")
         return True, ""
     if selecionado and not falha_suite:
+        if suite_completa_em_cache(sha, topo, base):
+            return True, ""
         if so_herdados:
             log("check final: push só com aprovação reaproveitada; "
                 "selecionado, completo em fundo")
@@ -3737,9 +3777,7 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
     # caminho completo: a falha registrada pode cobrir arquivos fora do
     # diff base..sha (vale também para a suíte em fundo forçada) — sem a
     # união, o filtro de cobertura pularia o check que falhou
-    arquivos_check: list[str] | None = arquivos
-    if caminho_falha.exists():
-        arquivos_check = _arquivos_com_falha(sha, topo, arquivos)
+    arquivos_check = _arquivos_check_completo(sha, topo, arquivos)
     ok, rel = _rodar_checks_completos(sha, topo, arquivos_check, abortar,
                                       **extra)
     if ok and falha_suite:
@@ -3851,7 +3889,7 @@ def _rodar_checks_completos(
             _fechar_pulos(pulos)
             return True, ""
         if arvore:
-            _gravar_deteccao(arvore, checks)
+            _gravar_deteccao(arvore, checks, [p for p, _ in ausentes])
         inicio_trava = time.monotonic()
         with (nullcontext(True) if vaga_reservada else trava_checks(cede=abortar is not None)) as livre:
             interrompido = _reconferir_apos_espera(inicio_trava, reconferir)
@@ -4820,19 +4858,24 @@ def _precisa_vaga(sha: str, topo: str, base: str) -> bool:
                if (c := _parse_check_manual(linha)) is not None]
     if not manuais and not _auto_check_ativo(topo):
         return False
-    # espelha rodar_checks: a falha registrada só força o completo na
-    # seleção; sem ela, semCheck e cache completo dispensam a vaga
-    falha = (check_final_selecionado(topo)
-             and (base_dir() / "suite-falhou.json").exists())
-    if not falha and (_so_sem_check(base, sha, topo)
-                      or suite_completa_em_cache(sha, topo, base)):
+    selecionado = check_final_selecionado(topo)
+    registro = (base_dir() / "suite-falhou.json").exists()
+    falha = selecionado and registro and _falha_ancestral(sha, topo)[1]
+    if not falha and _so_sem_check(base, sha, topo):
+        return False
+    # O cache do diff não cobre necessariamente os arquivos da falha.
+    ampliar = registro and (not selecionado or falha)
+    if not ampliar and suite_completa_em_cache(sha, topo, base):
         return False
     diff = git(["diff", "--name-only", "--no-renames", base, sha], cwd=topo)
     if diff.returncode:
         return True
     arquivos = [a.strip() for a in diff.stdout.splitlines() if a.strip()]
-    if falha:
-        arquivos = _arquivos_com_falha(sha, topo, arquivos)
+    if not selecionado or falha or any(_forca_completo(a) for a in arquivos):
+        arquivos = _arquivos_check_completo(sha, topo, arquivos)
+        if ampliar and suite_completa_em_cache(
+                sha, topo, base, arquivos, todos=arquivos is None):
+            return False
     if not manuais:
         with worktree_checks(sha, topo) as tmp:
             manuais = detectar_checks(tmp, topo, [])
