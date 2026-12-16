@@ -482,6 +482,7 @@ CHECK_CEDIDO = "check interrompido: push esperando"
 MARCADOR_PUSH_SEGURADO = "push segurado: os testes não puderam rodar agora"
 # impressos pela reconferência do remoto depois de espera longa no hook
 PUSH_OBSOLETO = "push obsoleto: remoto andou; faça rebase e envie de novo"
+PUSH_ERRO_REF = "consulta da ref local falhou; tentar novamente"
 PUSH_SUBSTITUIDO = "push substituído: branch andou; o próximo push cobre"
 # marcador interno: o commit já está publicado no remoto
 PUSH_JA_NO_REMOTO = "push já está no remoto; sem revisar"
@@ -536,10 +537,10 @@ def espera_checks() -> float:
     `TEMPO_ESPERA_CHECK_PUSH`); esgotada, o check devolve CHECK_OCUPADO e o
     push é segurado com `retentar-push`. Em fundo, `TEMPO_ESPERA_CHECK`.
     """
+    prazo = _PRAZO_VAGA.get()
+    if prazo is not None:
+        return max(0.0, prazo - time.monotonic())
     if os.environ.get("REVISOR_RETENTATIVA") == "1":
-        prazo = _PRAZO_VAGA.get()
-        if prazo is not None:
-            return max(0.0, prazo - time.monotonic())
         return max(TEMPO_ESPERA_CHECK, retentar_espera_lock_s())
     if not _PUSH_PRIMEIRO_PLANO:
         return TEMPO_ESPERA_CHECK
@@ -4858,7 +4859,8 @@ def caminho_correcao_push(novos: list[str], local_sha: str, relatorio: str,
                                  ref_ok)
 
 
-def _precisa_vaga(sha: str, topo: str, base: str) -> bool:
+def _precisa_vaga(sha: str, topo: str, base: str,
+                  so_herdados: bool = False) -> bool:
     """Reserva antecipada só para checks finais que cobrem o intervalo."""
     manuais = [c for linha in cfg_todos("check")
                if (c := _parse_check_manual(linha)) is not None]
@@ -4877,7 +4879,8 @@ def _precisa_vaga(sha: str, topo: str, base: str) -> bool:
     if diff.returncode:
         return True
     arquivos = [a.strip() for a in diff.stdout.splitlines() if a.strip()]
-    if not selecionado or falha or any(_forca_completo(a) for a in arquivos):
+    if not selecionado or falha or (
+            not so_herdados and any(_forca_completo(a) for a in arquivos)):
         arquivos = _arquivos_check_completo(sha, topo, arquivos)
         if ampliar and suite_completa_em_cache(
                 sha, topo, base, arquivos, todos=arquivos is None):
@@ -4982,7 +4985,7 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
     def _tratar_reconferencia(motivo: str) -> int | None:
         if motivo == PUSH_JA_NO_REMOTO:
             return 0
-        if motivo.startswith((PUSH_OBSOLETO, PUSH_SUBSTITUIDO)):
+        if motivo.startswith((PUSH_OBSOLETO, PUSH_SUBSTITUIDO, PUSH_ERRO_REF)):
             return 1
         return None
 
@@ -5013,13 +5016,14 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
             return 0
         # Uma só espera para o rápido, a IA e o final, inclusive por grupos.
         vaga = {}
-        if reconferir and _precisa_vaga(local_sha, topo, base):
+        if reconferir and _precisa_vaga(local_sha, topo, base, so_herdados=not novos_ia):
             inicio_trava = time.monotonic()
+            limite = espera_checks()
             if os.environ.get("REVISOR_RETENTATIVA") == "1":
                 # Reserve metade das três horas do push para IA e checks.
-                limite = min(90 * 60, espera_checks())
-                token = _PRAZO_VAGA.set(inicio_trava + limite)
-                reserva.callback(_PRAZO_VAGA.reset, token)
+                limite = min(90 * 60, limite)
+            token = _PRAZO_VAGA.set(inicio_trava + limite)
+            reserva.callback(_PRAZO_VAGA.reset, token)
             livre = reserva.enter_context(trava_checks())
             parado = _tratar_reconferencia(
                 _reconferir_apos_espera(inicio_trava, reconferir))
@@ -5029,7 +5033,7 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                 vaga["vaga_reservada"] = True
             else:
                 # reserva é otimização: sem vaga no prazo, segue o fluxo
-                # sem reserva. O final só usa o tempo restante na retentativa.
+                # sem reserva. O final só usa o tempo restante.
                 log("reserva antecipada da vaga esgotou; seguindo sem reserva")
         ok_rapido, relatorio_rapido = rodar_checks_rapidos(local_sha, topo, base, **vaga)
         if not ok_rapido:
@@ -7064,7 +7068,7 @@ def estado_ref_local(ref: str, sha: str, topo: str) -> str:
             if p.returncode == 0 and p.stdout.strip():
                 return "igual" if p.stdout.strip() == sha else "andou"
             q = git(["for-each-ref", "--format=%(refname)", ref], cwd=topo)
-            if q.returncode == 0 and ref not in q.stdout.split():
+            if q.returncode == 0 and not q.stderr and ref not in q.stdout.split():
                 return "andou"
             return "erro"
         p = git(["rev-parse", "-q", "--verify", f"{ref}^{{commit}}"],
@@ -7083,15 +7087,19 @@ def push_ainda_vale(local_sha: str, remote: str, remote_ref: str,
     Devolve "vale" (fast-forward ou consulta incerta), "ja_no_remoto"
     (igual ou ancestral do remoto), "obsoleto" (remoto não é ancestral do
     local) ou "branch_andou" (retentativa cuja local_ref de
-    REVISOR_RETENTATIVA_ORIGEM não aponta mais para o sha). Consulta
-    incerta nunca descarta o push; ref inexistente no remoto vale.
+    REVISOR_RETENTATIVA_ORIGEM não aponta mais para o sha) ou
+    "erro_ref" (consulta local inconclusiva). Consulta remota incerta
+    nunca descarta o push; ref inexistente no remoto vale.
     """
     _ULTIMO_REMOTO_SHA.set(None)
     origem = os.environ.get("REVISOR_RETENTATIVA_ORIGEM", "")
     if origem:
         pedido_sha, sep, local_ref = origem.partition(":")
         if sep and pedido_sha == local_sha and local_ref:
-            if estado_ref_local(local_ref, pedido_sha, topo) == "andou":
+            estado = estado_ref_local(local_ref, pedido_sha, topo)
+            if estado == "erro":
+                return "erro_ref"
+            if estado == "andou":
                 return "branch_andou"
     try:
         remoto_sha = sha_remoto(remote, remote_ref, topo)
@@ -7174,6 +7182,10 @@ def _reconferir_push_ref(local_sha: str, remote: str, remote_ref: str,
         log(f"push obsoleto: {remote} {remote_ref} andou para {alvo}; "
             "sem revisar")
         return PUSH_OBSOLETO
+    if resultado == "erro_ref":
+        log(PUSH_ERRO_REF)
+        _gravar_resultado_push(PUSH_ERRO_REF)
+        return PUSH_ERRO_REF
     if resultado == "branch_andou":
         log("branch andou; o próximo push cobre")
         print(PUSH_SUBSTITUIDO)
@@ -7360,6 +7372,9 @@ def cmd_retentar_push(sha_curto: str) -> int:
                 # recusa ("failed to push some refs") vai ao stderr:
                 # procurar o marcador na junção dos dois
                 fim_txt = (p.stdout + "\n" + p.stderr).strip() or "sem detalhes"
+                if resultado_hook == PUSH_ERRO_REF:
+                    time.sleep(60)
+                    continue
                 if (resultado_hook == PUSH_JA_NO_REMOTO
                         and push_ainda_vale(sha, remote, remote_ref, topo) == "ja_no_remoto"):
                     log(f"retentar-push {sha7(sha)}: publicação confirmada após recusa")

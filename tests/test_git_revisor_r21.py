@@ -30,7 +30,7 @@ _spec.loader.exec_module(mod)
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     """Roda git no repositório de teste e devolve o processo."""
-    return subprocess.run(["git", *args], cwd=cwd, check=True,
+    return subprocess.run(["git", *args], cwd=cwd, check=True, env=mod.env_limpo(),
                           capture_output=True, text=True)
 
 
@@ -530,6 +530,7 @@ def test_status_mostra_quem_segura_a_vaga_sem_ficha(
 
 
 @pytest.mark.parametrize("saida", [
+    mod.PUSH_SUBSTITUIDO,
     "FAIL test_x: esperado " + mod.PUSH_OBSOLETO + mod.PUSH_SUBSTITUIDO,
     mod._relatorio_check("pytest", "1", "FAIL test_x\n" + mod.PUSH_OBSOLETO),
 ])
@@ -663,7 +664,8 @@ def test_origem_nao_substitui_correcao_nem_erro_de_consulta(repo, monkeypatch, i
     monkeypatch.setattr(mod, "git", _proibido("rev-parse") if interno else
                         lambda *a, **k: subprocess.CompletedProcess([], 128, "", "erro"))
     sha = "correcao" if interno else "original"
-    assert mod.push_ainda_vale(sha, "origin", ref, str(repo)) == "vale"
+    esperado = "vale" if interno else "erro_ref"
+    assert mod.push_ainda_vale(sha, "origin", ref, str(repo)) == esperado
 
 
 @pytest.mark.parametrize("caso", ["obsoleto", "publicado", "branch", "criacao", "segunda", "falha"])
@@ -968,13 +970,16 @@ def test_notificar_desligado_fica_so_no_log(repo, monkeypatch, valor, mostra):
 
 
 
+@pytest.mark.parametrize("aviso", [False, True])
 def test_ref_local_com_objeto_indisponivel_nao_e_branch_andou(
-        repo, remoto, monkeypatch):
+        repo, remoto, monkeypatch, aviso):
     """Ref no sha original, mas leitura falha: erro, nunca "andou"."""
     _, local = _base_e_local(repo)
     real = mod.git
 
     def quebrado(args, **kwargs):
+        if aviso and args[:1] == ["for-each-ref"]:
+            return subprocess.CompletedProcess(args, 0, "", "warning: broken ref")
         if args[:1] == ["show-ref"]:
             return subprocess.CompletedProcess(args, 128, "", "fatal")
         return real(args, **kwargs)
