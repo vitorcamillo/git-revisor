@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import inspect
 import json
 import os
 import subprocess
@@ -319,6 +320,9 @@ def test_criterio4_branch_andou_sai_substituido_e_apaga_pedido(
     def fake_git(args, **kwargs):
         if args and args[0] == "push":
             pushes.append(list(args))
+            canal = (kwargs.get("env_extra") or {}).get(mod.ENV_RESULTADO_PUSH)
+            if canal:
+                Path(canal).write_text(mod.PUSH_SUBSTITUIDO + "\n", encoding="utf-8")
             return subprocess.CompletedProcess(
                 ["git", *args], 1, mod.PUSH_SUBSTITUIDO + "\n", "")
         return real_git(args, **kwargs)
@@ -422,6 +426,9 @@ def test_criterio8_retentar_reconhece_obsoleto_uma_vez(
     def fake_git(args, **kwargs):
         if args and args[0] == "push":
             pushes.append(list(args))
+            canal = (kwargs.get("env_extra") or {}).get(mod.ENV_RESULTADO_PUSH)
+            if canal:
+                Path(canal).write_text(mod.PUSH_OBSOLETO + "\n", encoding="utf-8")
             return subprocess.CompletedProcess(
                 ["git", *args], 1, mod.PUSH_OBSOLETO + "\n", "")
         return real_git(args, **kwargs)
@@ -519,3 +526,112 @@ def test_status_mostra_quem_segura_a_vaga_sem_ficha(
     assert any(l.startswith(f"fila: rodando check pid {os.getpid()} ")
                for l in linhas), linhas
     assert mod.linhas_fila_checks() == []
+
+
+def test_marcador_na_saida_de_teste_nao_vale_como_resultado(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Marcador só na saída (ex.: teste falho que o imprime) não encerra ok."""
+    sha = _commit(repo, {"a.txt": "1\n"}, "feat: base")
+    pedido = _escrever_pedido(repo, sha)
+    real_git = mod.git
+
+    def fake_git(args, **kwargs):
+        if args and args[0] == "push":
+            return subprocess.CompletedProcess(
+                ["git", *args], 1,
+                "FAIL test_x: esperado " + mod.PUSH_SUBSTITUIDO + "\n", "")
+        return real_git(args, **kwargs)
+
+    monkeypatch.setattr(mod, "git", fake_git)
+    avisos: list[tuple[str, str]] = []
+    _condicoes_retentar_livres(monkeypatch)
+    monkeypatch.setattr(
+        mod, "notificar", lambda titulo, msg: avisos.append((titulo, msg)))
+    assert mod.cmd_retentar_push(sha) == 1
+    assert any(a[0] == "Push ainda bloqueado" for a in avisos)
+    assert not pedido.exists()
+
+
+def test_ref_criada_durante_a_espera_e_obsoleta(
+        repo: Path, remoto: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture) -> None:
+    """Ref inexistente no início, criada divergente na espera: obsoleto."""
+    base = _commit(repo, {"a.txt": "base\n"}, "feat: base")
+    _git(repo, "push", "-q", "origin", "main")
+    fora = _remoto_fora_da_linha(repo, base)
+    local = _commit(repo, {"b.txt": "local\n"}, "feat: local")
+    sentinela = _configurar_check_sentinela(repo, remoto.parent)
+    monkeypatch.setattr(mod, "sha_remoto", lambda *a: fora)
+    relogio = _falso_tempo(monkeypatch)
+    _trava_checks_fake(monkeypatch, relogio, 31.0)
+    _mocks_push(monkeypatch)
+    _aprova_ia(monkeypatch)
+    rc = mod.hook_pre_push(
+        "origin", str(remoto),
+        _entrada("refs/heads/main", local, "refs/heads/nova", "0" * 40))
+    assert rc == 1
+    assert mod.PUSH_OBSOLETO in capsys.readouterr().out
+    assert not sentinela.exists()
+    assert mod.ler_relatorio(local) is None
+
+
+def test_vaga_sem_arquivo_nao_esconde_dono_das_outras(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Com vagas extras ainda não criadas, o dono da vaga 0 aparece."""
+    monkeypatch.setattr(mod, "vagas_checks", lambda: 3)
+    with mod.trava_vaga_checks(0, somente_principal=True) as livre:
+        assert livre
+        assert not mod.arquivos_vagas_checks()[2].exists()
+        assert os.getpid() in mod._pids_com_vaga()
+
+
+# ------------------------------------------------- QA/suíte sem a vez do push
+
+_VARS_PUSH = {"REVISOR_FILA_DESDE": "1797380000.0",
+              "REVISOR_RETENTATIVA": "1",
+              "REVISOR_RETENTATIVA_ORIGEM": "a" * 40 + ":refs/heads/x"}
+
+
+def _popen_que_grava(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    """Popen falso para comandos do revisor; git segue real."""
+    chamadas: list[dict] = []
+    real = subprocess.Popen
+
+    class _Proc:
+        pid = 424242
+
+    def falso(cmd, **kwargs):
+        if cmd and cmd[0] == "git":
+            return real(cmd, **kwargs)
+        chamadas.append(kwargs)
+        return _Proc()
+
+    monkeypatch.setattr(mod.subprocess, "Popen", falso)
+    return chamadas
+
+
+def test_suite_em_fundo_nasce_sem_as_variaveis_do_push(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Suíte disparada de uma retentativa não herda a hora de chegada."""
+    base = _commit(repo, {"a.txt": "1\n"}, "feat: base")
+    sha = _commit(repo, {"b.txt": "2\n"}, "feat: b")
+    for chave, valor in _VARS_PUSH.items():
+        monkeypatch.setenv(chave, valor)
+    monkeypatch.setenv("REVISOR_OUTRA", "fica")
+    chamadas = _popen_que_grava(monkeypatch)
+    mod.disparar_suite_completa(sha, base, str(repo))
+    assert len(chamadas) == 1
+    env = chamadas[0]["env"]
+    assert not set(_VARS_PUSH) & set(env)
+    assert env["REVISOR_OUTRA"] == "fica"
+
+
+def test_qa_em_fundo_nasce_sem_as_variaveis_do_push(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """QA disparado de uma retentativa não herda a hora de chegada."""
+    for chave, valor in _VARS_PUSH.items():
+        monkeypatch.setenv(chave, valor)
+    env = mod.env_fundo()
+    assert not set(_VARS_PUSH) & set(env)
+    fonte = inspect.getsource(mod.disparar_qa)
+    assert "env_fundo()" in fonte and "**os.environ" not in fonte

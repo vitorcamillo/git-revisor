@@ -479,6 +479,8 @@ PUSH_OBSOLETO = "push obsoleto: remoto andou; faça rebase e envie de novo"
 PUSH_SUBSTITUIDO = "push substituído: branch andou; o próximo push cobre"
 # marcador interno: o commit já está publicado no remoto
 PUSH_JA_NO_REMOTO = "push já está no remoto; sem revisar"
+# arquivo onde o hook grava o marcador da reconferência para o retentar-push
+ENV_RESULTADO_PUSH = "REVISOR_RESULTADO_PUSH"
 # impresso só quando o retentar-push foi agendado de fato (quem automatiza o
 # push, como o guardião do JARVIS, distingue "segurado e agendado" por ele)
 MARCADOR_RETENTATIVA_AGENDADA = "vou tentar de novo sozinho"
@@ -984,6 +986,17 @@ def lock_ocupado() -> bool:
 
 
 # ------------------------------------------------- push esperando (prioridade)
+
+# variáveis do push que disparou o processo em fundo: herdadas, davam ao QA
+# e à suíte a hora de chegada da retentativa e a vez na frente dos pushes
+ENV_DO_PUSH = ("REVISOR_FILA_DESDE", "REVISOR_RETENTATIVA",
+               "REVISOR_RETENTATIVA_ORIGEM", ENV_RESULTADO_PUSH)
+
+
+def env_fundo() -> dict[str, str]:
+    """Ambiente para QA/suíte em fundo, sem as variáveis do push de origem."""
+    return {k: v for k, v in os.environ.items() if k not in ENV_DO_PUSH}
+
 
 def _apagar_aviso(caminho: Path) -> None:
     """Apaga arquivo de aviso de push se ainda existir; falha é ignorada."""
@@ -3484,7 +3497,7 @@ def disparar_suite_completa(local_sha: str, base: str, topo: str) -> None:
              "suite-completa", local_sha],
             start_new_session=True, stdin=subprocess.DEVNULL,
             stdout=arq_log, stderr=arq_log, cwd=topo,
-            env={**os.environ, TOKEN_SUITE_FUNDO_ENV: token})
+            env={**env_fundo(), TOKEN_SUITE_FUNDO_ENV: token})
     except OSError as exc:
         log(f"suíte em fundo: não consegui disparar: {exc}")
         return
@@ -6540,11 +6553,14 @@ def linhas_checks() -> list[str]:
 def _pids_com_vaga() -> set[int]:
     """Pids que seguram alguma vaga do lock de checks (via /proc/locks)."""
     donos: set[int] = set()
-    try:
-        inodes = set()
-        for caminho in arquivos_vagas_checks():
+    inodes = set()
+    for caminho in arquivos_vagas_checks():
+        try:  # vaga ainda não criada não esconde as outras
             st = caminho.stat()
-            inodes.add((os.major(st.st_dev), os.minor(st.st_dev), st.st_ino))
+        except OSError:
+            continue
+        inodes.add((os.major(st.st_dev), os.minor(st.st_dev), st.st_ino))
+    try:
         texto = Path("/proc/locks").read_text(encoding="utf-8",
                                               errors="ignore")
     except (OSError, ValueError):
@@ -6964,6 +6980,17 @@ def push_ainda_vale(local_sha: str, remote: str, remote_ref: str,
     return "obsoleto"
 
 
+def _gravar_resultado_push(marcador: str) -> None:
+    """Grava o marcador no canal de `ENV_RESULTADO_PUSH`, se houver."""
+    destino = os.environ.get(ENV_RESULTADO_PUSH)
+    if not destino:
+        return
+    try:
+        Path(destino).write_text(marcador + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _reconferir_push_ref(local_sha: str, remote: str, remote_ref: str,
                          topo: str, remote_sha: str | None) -> str:
     """Interpreta `push_ainda_vale` e anuncia o resultado; devolve o marcador.
@@ -6972,14 +6999,15 @@ def _reconferir_push_ref(local_sha: str, remote: str, remote_ref: str,
     já era não fast-forward no início (forçado) não é barrado.
     """
     resultado = push_ainda_vale(local_sha, remote, remote_ref, topo)
-    if resultado == "obsoleto" and remote_sha is not None:
+    # ref inexistente no início (sha zerado) é criação, não push forçado:
+    # se outro push criou a ref divergente durante a espera, é obsoleto
+    if (resultado == "obsoleto" and remote_sha
+            and not ZEROS.match(remote_sha)):
         try:
             ancestral_inicio = ancestral(remote_sha, local_sha, topo)
         except (subprocess.TimeoutExpired, OSError):
             ancestral_inicio = None
-        forcado = (ZEROS.match(remote_sha or "")
-                   or ancestral_inicio is not True)
-        if forcado:
+        if ancestral_inicio is not True:  # forçado no início, ou incerto
             log(f"push {sha7(local_sha)}: era não fast-forward no início; "
                 "reconferência não barra (push forçado)")
             return "vale"
@@ -7000,12 +7028,14 @@ def _reconferir_push_ref(local_sha: str, remote: str, remote_ref: str,
         print(f"push obsoleto: {remote} {remote_ref} andou para {alvo}; "
               "faça rebase e envie de novo")
         print(PUSH_OBSOLETO)
+        _gravar_resultado_push(PUSH_OBSOLETO)
         log(f"push obsoleto: {remote} {remote_ref} andou para {alvo}; "
             "sem revisar")
         return PUSH_OBSOLETO
     if resultado == "branch_andou":
         log("branch andou; o próximo push cobre")
         print(PUSH_SUBSTITUIDO)
+        _gravar_resultado_push(PUSH_SUBSTITUIDO)
         return PUSH_SUBSTITUIDO
     return "vale"
 
@@ -7153,16 +7183,27 @@ def cmd_retentar_push(sha_curto: str) -> int:
                     if atual.returncode or atual.stdout.strip() != sha:
                         log("retentar-push: branch andou; o próximo push cobre")
                         return 0
+                # canal próprio para o resultado da reconferência: a saída
+                # do hook mistura a dos checks, que pode conter o marcador
+                canal = base_dir() / f"resultado-push-{os.getpid()}"
+                _apagar_aviso(canal)
                 try:
                     p = git(["push", remote, f"{sha}:{remote_ref}"],
                             cwd=topo, timeout=3 * 3600,
                             env_extra={"REVISOR_RETENTATIVA": "1",
                                        "REVISOR_RETENTATIVA_ORIGEM": f"{sha}:{local_ref}",
-                                       "REVISOR_FILA_DESDE": repr(desde)})
+                                       "REVISOR_FILA_DESDE": repr(desde),
+                                       ENV_RESULTADO_PUSH: str(canal)})
                 except (subprocess.TimeoutExpired, OSError) as exc:
+                    _apagar_aviso(canal)
                     notificar("Push ainda bloqueado",
                               f"Push ainda bloqueado: {exc}"[:500])
                     return 1
+                try:
+                    resultado_hook = canal.read_text(encoding="utf-8").strip()
+                except OSError:
+                    resultado_hook = ""
+                _apagar_aviso(canal)
                 if p.returncode == 0:
                     notificar("Push enviado",
                               f"{sha7(sha)} enviado para {remote} ({local_ref})")
@@ -7171,13 +7212,13 @@ def cmd_retentar_push(sha_curto: str) -> int:
                 # recusa ("failed to push some refs") vai ao stderr:
                 # procurar o marcador na junção dos dois
                 fim_txt = (p.stdout + "\n" + p.stderr).strip() or "sem detalhes"
-                if PUSH_OBSOLETO in fim_txt:
+                if resultado_hook == PUSH_OBSOLETO:
                     notificar(
                         "Push ficou obsoleto",
                         f"{sha7(sha)}: {remote} {remote_ref} andou e este "
                         "commit não é mais fast-forward; sem retentativa")
                     return 1
-                if PUSH_SUBSTITUIDO in fim_txt:
+                if resultado_hook == PUSH_SUBSTITUIDO:
                     log("retentar-push: branch andou; o próximo push cobre")
                     return 0
                 if MARCADOR_PUSH_SEGURADO in fim_txt:
@@ -8422,7 +8463,7 @@ def disparar_qa(novos: list[str], local_sha: str, topo: str, base: str,
             [sys.executable, str(Path(__file__).resolve()), "qa", local_sha],
             start_new_session=True, stdin=subprocess.DEVNULL,
             stdout=saida, stderr=saida, cwd=_pasta_estavel_qa(topo),
-            env={**os.environ, TOKEN_QA_FUNDO_ENV: token,
+            env={**env_fundo(), TOKEN_QA_FUNDO_ENV: token,
                  "REVISOR_QA_RODADA": str(rodada)})
     except OSError as exc:
         log(f"qa: não consegui disparar: {exc}")
