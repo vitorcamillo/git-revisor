@@ -11,8 +11,8 @@ marcadores e `git revisor status` mostra a fila do lock de checks.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import importlib.util
-import inspect
 import json
 import os
 import subprocess
@@ -636,10 +636,35 @@ def test_qa_em_fundo_nasce_sem_as_variaveis_do_push(
     """QA disparado de uma retentativa não herda a hora de chegada."""
     for chave, valor in _VARS_PUSH.items():
         monkeypatch.setenv(chave, valor)
-    env = mod.env_fundo()
-    assert not set(_VARS_PUSH) & set(env)
-    fonte = inspect.getsource(mod.disparar_qa)
-    assert "env_fundo()" in fonte and "**os.environ" not in fonte
+    base = _commit(repo, {"a.txt": "base"}, "feat: base")
+    sha = _commit(repo, {"api.py": "x = 1"}, "feat: api")
+    monkeypatch.setenv("REVISOR_QA", "1")
+    chamadas = _popen_que_grava(monkeypatch)
+    mod.disparar_qa([sha], sha, str(repo), base, "origin", "refs/heads/main")
+    assert len(chamadas) == 1
+    assert not set(_VARS_PUSH) & set(chamadas[0]["env"])
+
+
+def test_vaga_extra_de_outro_repositorio(repo, monkeypatch):
+    monkeypatch.setattr(mod, "vagas_checks", lambda: 2)
+    extra = mod.arquivos_vagas_checks()[1]
+    extra.parent.mkdir(parents=True, exist_ok=True)
+    with extra.open("w") as arquivo:
+        fcntl.flock(arquivo, fcntl.LOCK_EX)
+        monkeypatch.setattr(mod, "vagas_checks", lambda: 1)
+        assert os.getpid() in mod._pids_com_vaga()
+
+
+@pytest.mark.parametrize("interno", [False, True])
+def test_origem_nao_substitui_correcao_nem_erro_de_consulta(repo, monkeypatch, interno):
+    ref = "refs/heads/main"
+    monkeypatch.setenv("REVISOR_RETENTATIVA_ORIGEM", f"original:{ref}")
+    monkeypatch.setattr(mod, "sha_remoto", lambda *a: None)
+    monkeypatch.setattr(mod, "git", _proibido("rev-parse") if interno else
+                        lambda *a, **k: subprocess.CompletedProcess([], 128, "", "erro"))
+    sha = "correcao" if interno else "original"
+    assert mod.push_ainda_vale(sha, "origin", ref, str(repo)) == "vale"
+
 
 @pytest.mark.parametrize("caso", ["obsoleto", "publicado", "branch", "criacao", "segunda", "falha"])
 def test_ia_primeiro_reconfere_antes_do_rapido(
@@ -691,6 +716,37 @@ def test_canal_nao_herdado(monkeypatch):
     assert mod.ENV_RESULTADO_PUSH not in mod.env_limpo()
 
 
+def test_branch_excluida_durante_espera(repo, monkeypatch):
+    local = _commit(repo, {"a.txt": "a"}, "feat: local")
+    ref = "refs/heads/excluida"
+    monkeypatch.setenv("REVISOR_RETENTATIVA_ORIGEM", f"{local}:{ref}")
+    monkeypatch.setattr(mod, "sha_remoto", _proibido("sha_remoto"))
+    assert mod.push_ainda_vale(local, "origin", ref, str(repo)) == "branch_andou"
+
+
+@pytest.mark.parametrize("falha", [1, 2])
+def test_retentar_preserva_pedido_ate_consulta_voltar(repo, remoto, monkeypatch, falha):
+    _, local = _base_e_local(repo)
+    pedido = _escrever_pedido(repo, local)
+    _condicoes_retentar_livres(monkeypatch)
+    real = mod.git
+    consultas = []
+
+    def consultar(args, **kwargs):
+        if args[:3] == ["show-ref", "--verify", "--hash"]:
+            assert pedido.exists()
+            consultas.append(args)
+            if len(consultas) == falha:
+                return subprocess.CompletedProcess(args, 128, "", "erro")
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(mod, "git", consultar)
+    monkeypatch.setattr(mod, "sha_remoto", lambda *a: local if len(consultas) > falha else None)
+    assert mod.cmd_retentar_push(local) == 0
+    assert len(consultas) == falha + 1
+    assert not pedido.exists()
+
+
 @pytest.mark.parametrize("confirmado", [True, False])
 def test_recusa_apos_publicacao(repo, remoto, monkeypatch, confirmado):
     base, local = _base_e_local(repo)
@@ -726,13 +782,33 @@ def test_ia_primeiro_sem_segunda_espera(repo, remoto, monkeypatch, ativo):
     _aprova_ia(monkeypatch)
     relogio = _falso_tempo(monkeypatch)
     esperas = []
+    etapas = []
+    reservada = False
+
+    def observar(nome):
+        original = getattr(mod, nome)
+
+        def executar(*args, **kwargs):
+            assert reservada is ativo
+            etapas.append(nome)
+            return original(*args, **kwargs)
+        monkeypatch.setattr(mod, nome, executar)
+
+    ordem = ["rodar_checks_rapidos", "revisar_diff", "rodar_checks"]
+    for nome in ordem:
+        observar(nome)
 
     @contextlib.contextmanager
     def espera(cede=False):
+        nonlocal reservada
         segundos = 31 if esperas else 0
         esperas.append(segundos)
         relogio["t"] += segundos
-        yield True
+        reservada = True
+        try:
+            yield True
+        finally:
+            reservada = False
 
     monkeypatch.setattr(mod, "trava_checks", espera)
     monkeypatch.setattr(mod, "trava_vaga_checks", _proibido("nova vaga"))
@@ -740,6 +816,8 @@ def test_ia_primeiro_sem_segunda_espera(repo, remoto, monkeypatch, ativo):
     entrada = _entrada(ref, local, ref, base)
     assert mod.hook_pre_push("origin", str(remoto), entrada) == 0
     assert esperas == ([0] if ativo else [])
+    assert etapas == ordem
+    assert not reservada
 
 
 def test_reserva_esgotada_nao_bloqueia_o_push(repo, remoto, monkeypatch):
@@ -751,9 +829,12 @@ def test_reserva_esgotada_nao_bloqueia_o_push(repo, remoto, monkeypatch):
     _aprova_ia(monkeypatch)
     monkeypatch.setattr(mod, "rodar_checks_rapidos",
                         lambda *a, **k: (True, ""))
+    monkeypatch.setenv("REVISOR_RETENTATIVA", "1")
+    relogio = _falso_tempo(monkeypatch)
     finais: list[dict] = []
 
     def final(*a, **k):
+        assert mod.espera_checks() == 0
         finais.append(k)
         return True, ""
 
@@ -761,6 +842,8 @@ def test_reserva_esgotada_nao_bloqueia_o_push(repo, remoto, monkeypatch):
 
     @contextlib.contextmanager
     def esgotada(cede=False):
+        assert mod.espera_checks() == 5400
+        relogio["t"] += 5400
         yield False
 
     monkeypatch.setattr(mod, "trava_checks", esgotada)
@@ -868,8 +951,40 @@ def test_notificar_desligado_fica_so_no_log(repo, monkeypatch, valor, mostra):
     _git(repo, "config", "revisor.notificar", valor)
     monkeypatch.setenv("DISPLAY", ":0")
     chamou = []
-    monkeypatch.setattr(mod.shutil, "which", lambda n: chamou.append(n))
+    real = subprocess.run
+
+    def executar(cmd, *args, **kwargs):
+        if cmd[0] == "notify-send":
+            chamou.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0)
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(mod.shutil, "which", lambda n: f"/usr/bin/{n}")
+    monkeypatch.setattr(mod.subprocess, "run", executar)
     mod.notificar("titulo", "mensagem")
-    assert bool(chamou) is mostra
+    assert chamou == ([["notify-send", f"Revisor git: {repo.name}", "mensagem"]] if mostra else [])
     assert "titulo: mensagem" in (mod.base_dir() / "log.txt").read_text(
         encoding="utf-8")
+
+
+
+def test_ref_local_com_objeto_indisponivel_nao_e_branch_andou(
+        repo, remoto, monkeypatch):
+    """Ref no sha original, mas leitura falha: erro, nunca "andou"."""
+    _, local = _base_e_local(repo)
+    real = mod.git
+
+    def quebrado(args, **kwargs):
+        if args[:1] == ["show-ref"]:
+            return subprocess.CompletedProcess(args, 128, "", "fatal")
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(mod, "git", quebrado)
+    assert mod.estado_ref_local("refs/heads/main", local, str(repo)) == "erro"
+
+
+def test_ref_local_apagada_e_andou_e_igual_e_igual(repo, remoto):
+    """Branch apagada confirmada é "andou"; no sha do pedido é "igual"."""
+    _, local = _base_e_local(repo)
+    assert mod.estado_ref_local("refs/heads/main", local, str(repo)) == "igual"
+    assert mod.estado_ref_local("refs/heads/sumiu", local, str(repo)) == "andou"

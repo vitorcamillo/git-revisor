@@ -524,6 +524,9 @@ def push_em_primeiro_plano() -> bool:
             and os.environ.get("REVISOR_RETENTATIVA") != "1")
 
 
+_PRAZO_VAGA: ContextVar[float | None] = ContextVar("prazo_vaga", default=None)
+
+
 def espera_checks() -> float:
     """Segundos de espera pelo lock global de checks.
 
@@ -534,6 +537,9 @@ def espera_checks() -> float:
     push é segurado com `retentar-push`. Em fundo, `TEMPO_ESPERA_CHECK`.
     """
     if os.environ.get("REVISOR_RETENTATIVA") == "1":
+        prazo = _PRAZO_VAGA.get()
+        if prazo is not None:
+            return max(0.0, prazo - time.monotonic())
         return max(TEMPO_ESPERA_CHECK, retentar_espera_lock_s())
     if not _PUSH_PRIMEIRO_PLANO:
         return TEMPO_ESPERA_CHECK
@@ -5009,6 +5015,11 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
         vaga = {}
         if reconferir and _precisa_vaga(local_sha, topo, base):
             inicio_trava = time.monotonic()
+            if os.environ.get("REVISOR_RETENTATIVA") == "1":
+                # Reserve metade das três horas do push para IA e checks.
+                limite = min(90 * 60, espera_checks())
+                token = _PRAZO_VAGA.set(inicio_trava + limite)
+                reserva.callback(_PRAZO_VAGA.reset, token)
             livre = reserva.enter_context(trava_checks())
             parado = _tratar_reconferencia(
                 _reconferir_apos_espera(inicio_trava, reconferir))
@@ -5018,8 +5029,7 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                 vaga["vaga_reservada"] = True
             else:
                 # reserva é otimização: sem vaga no prazo, segue o fluxo
-                # sem reserva (o check final espera e decide por conta própria)
-                reserva.close()
+                # sem reserva. O final só usa o tempo restante na retentativa.
                 log("reserva antecipada da vaga esgotou; seguindo sem reserva")
         ok_rapido, relatorio_rapido = rodar_checks_rapidos(local_sha, topo, base, **vaga)
         if not ok_rapido:
@@ -6661,7 +6671,10 @@ def _pids_com_vaga() -> set[int]:
     """Pids que seguram alguma vaga do lock de checks (via /proc/locks)."""
     donos: set[int] = set()
     inodes = set()
-    for caminho in arquivos_vagas_checks():
+    base = arquivo_trava_checks()
+    extras = (p for p in base.parent.glob(f"{base.name}.*")
+              if p.name[len(base.name) + 1:].isdigit())
+    for caminho in (base, *extras):
         try:  # vaga ainda não criada não esconde as outras
             st = caminho.stat()
         except OSError:
@@ -7037,6 +7050,32 @@ _ULTIMO_REMOTO_SHA: ContextVar[str | None] = ContextVar(
     "ultimo_remoto_sha", default=None)
 
 
+def estado_ref_local(ref: str, sha: str, topo: str) -> str:
+    """"igual", "andou" (aponta para outro sha ou foi apagada) ou "erro".
+
+    Ref completa (refs/...) é lida sem descascar (`show-ref`), e a
+    ausência só vale se `for-each-ref` confirmar: objeto indisponível ou
+    falha operacional dão "erro", nunca "andou". Sha solto (HEAD
+    destacado) vale como "andou" só se o commit sumiu de fato (exit 1).
+    """
+    try:
+        if ref.startswith("refs/"):
+            p = git(["show-ref", "--verify", "--hash", ref], cwd=topo)
+            if p.returncode == 0 and p.stdout.strip():
+                return "igual" if p.stdout.strip() == sha else "andou"
+            q = git(["for-each-ref", "--format=%(refname)", ref], cwd=topo)
+            if q.returncode == 0 and ref not in q.stdout.split():
+                return "andou"
+            return "erro"
+        p = git(["rev-parse", "-q", "--verify", f"{ref}^{{commit}}"],
+                cwd=topo)
+    except (subprocess.TimeoutExpired, OSError):
+        return "erro"
+    if p.returncode == 0 and p.stdout.strip():
+        return "igual" if p.stdout.strip() == sha else "andou"
+    return "andou" if p.returncode == 1 else "erro"
+
+
 def push_ainda_vale(local_sha: str, remote: str, remote_ref: str,
                     topo: str) -> str:
     """Reconfere no remoto se o push de `local_sha` ainda faz sentido.
@@ -7051,13 +7090,8 @@ def push_ainda_vale(local_sha: str, remote: str, remote_ref: str,
     origem = os.environ.get("REVISOR_RETENTATIVA_ORIGEM", "")
     if origem:
         pedido_sha, sep, local_ref = origem.partition(":")
-        if sep and pedido_sha and local_ref:
-            try:
-                p = git(["rev-parse", "-q", "--verify",
-                         f"{local_ref}^{{commit}}"], cwd=topo)
-            except (subprocess.TimeoutExpired, OSError):
-                return "vale"
-            if p.returncode != 0 or p.stdout.strip() != pedido_sha:
+        if sep and pedido_sha == local_sha and local_ref:
+            if estado_ref_local(local_ref, pedido_sha, topo) == "andou":
                 return "branch_andou"
     try:
         remoto_sha = sha_remoto(remote, remote_ref, topo)
@@ -7251,9 +7285,12 @@ def cmd_retentar_push(sha_curto: str) -> int:
                           f"{sha7(sha)}: a máquina não liberou em {horas:g} h; "
                           "rode git push de novo quando puder")
                 return 1
-            p_ref = git(["rev-parse", "-q", "--verify",
-                         f"{local_ref}^{{commit}}"], cwd=topo)
-            if p_ref.returncode != 0 or p_ref.stdout.strip() != sha:
+            estado = estado_ref_local(local_ref, sha, topo)
+            if estado == "erro":
+                log("retentar-push: consulta da ref local falhou; tentando de novo")
+                time.sleep(60)
+                continue
+            if estado == "andou":
                 if destacado:
                     notificar("Push ainda bloqueado",
                               f"{sha7(sha)}: o commit sumiu do repositório; "
@@ -7286,9 +7323,12 @@ def cmd_retentar_push(sha_curto: str) -> int:
                         "commit não é mais fast-forward; sem retentativa")
                     return 1
                 if not destacado:
-                    atual = git(["rev-parse", "-q", "--verify",
-                                 f"{local_ref}^{{commit}}"], cwd=topo)
-                    if atual.returncode or atual.stdout.strip() != sha:
+                    estado = estado_ref_local(local_ref, sha, topo)
+                    if estado == "erro":
+                        log("retentar-push: consulta da ref local falhou; tentando de novo")
+                        time.sleep(60)
+                        continue
+                    if estado == "andou":
                         log("retentar-push: branch andou; o próximo push cobre")
                         return 0
                 # canal próprio para o resultado da reconferência: a saída
