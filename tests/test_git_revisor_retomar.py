@@ -119,13 +119,14 @@ def test_falha_ao_gravar_pid_encerra_filho_sob_lock(repo, monkeypatch):
     assert eventos == ["kill", "wait"]
 
 
-def test_pedido_com_pid_morto_e_redisparado(repo, monkeypatch, popen_falso):
+@pytest.mark.parametrize("sha", [SHA, "b" * 64])
+def test_pedido_com_pid_morto_e_redisparado(repo, monkeypatch, popen_falso, sha):
     monkeypatch.setattr(mod, "_ler_cmdline", _cmdline(None))
-    arq = _escrever(_base(pid=111))
+    arq = _escrever(_base(pid=111), sha)
 
     assert mod.retomar_retentativas_orfas(str(repo)) == 1
 
-    assert popen_falso and popen_falso[0][-2:] == ["retentar-push", SHA]
+    assert popen_falso and popen_falso[0][-2:] == ["retentar-push", sha]
     dados = json.loads(arq.read_text(encoding="utf-8"))
     assert dados["pid"] == PID_NOVO
     assert dados["retomadas"] == 1
@@ -205,13 +206,13 @@ def _destacar():
 
 def test_sigterm_preserva_pedido_e_ref(repo, monkeypatch):
     sha, ref = _destacar()
-    arq = _escrever(_base(local_ref=sha, pid=444), sha)
+    arq = _escrever(_base(local_ref=sha, pid=os.getpid()), sha)
     monkeypatch.setattr(mod, "estado_ref_local",
                         lambda *args: mod._sair_143(signal.SIGTERM, None))
     with pytest.raises(SystemExit) as exc:
         mod.cmd_retentar_push(sha)
     assert exc.value.code == 143
-    assert json.loads(arq.read_text())["pid"] == 444
+    assert json.loads(arq.read_text())["pid"] == os.getpid()
     assert subprocess.check_output(["git", "rev-parse", ref], text=True).strip() == sha
 
 
@@ -357,3 +358,67 @@ def test_agendamento_bloqueia_retomada_antes_do_pid(repo, monkeypatch, popen_fal
     assert mod.disparar_retentar_push(SHA, "origin", "refs/heads/main",
                                      "refs/heads/main", str(repo))
     assert len(popen_falso) == 1
+
+
+def test_falha_popen_remove_apenas_pedido_novo(repo, monkeypatch):
+    real = subprocess.Popen
+    tentativas = []
+
+    def falhar(argv, *args, **kwargs):
+        if "retentar-push" in argv:
+            tentativas.append(argv)
+            raise OSError("sem processo")
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", falhar)
+    monkeypatch.setattr(mod, "_ler_cmdline", _cmdline(None))
+    assert not mod.disparar_retentar_push(SHA, "origin", "refs/heads/main",
+                                          "refs/heads/main", str(repo))
+    assert not (_pasta() / f"{SHA}.json").exists()
+    arq = _escrever(_base(pid=111, retomadas=1))
+    antes = arq.read_bytes()
+    assert mod.retomar_retentativas_orfas(str(repo)) == 0
+    assert len(tentativas) == 2
+    assert arq.read_bytes() == antes
+
+
+@pytest.mark.parametrize("extra", [{}, {"pid": PID_NOVO}])
+def test_filho_sem_pid_proprio_nao_processa_pedido(repo, monkeypatch, extra):
+    sha = mod.sha_completo("HEAD")
+    arq = _escrever(_base(**extra), sha)
+    antes = arq.read_bytes()
+    ler = mod._ler_json
+    leituras = []
+
+    def ler_sob_lock(caminho):
+        if caminho == arq:
+            with (arq.parent / ".retomada.lock").open() as lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            leituras.append(caminho)
+        return ler(caminho)
+
+    monkeypatch.setattr(mod, "_ler_json", ler_sob_lock)
+    monkeypatch.setattr(mod, "estado_ref_local", lambda *a: pytest.fail("processou"))
+    assert mod.cmd_retentar_push(sha) == 1
+    assert leituras == [arq]
+    assert arq.read_bytes() == antes
+
+
+def test_todos_descobre_agendamento_sem_worktree_persistente(
+        repo, monkeypatch, popen_falso, capsys):
+    subprocess.run(["git", "config", "revisor.worktreePersistente", "false"], check=True)
+    assert not mod.pasta_cache_repo().exists()
+    assert mod.disparar_retentar_push(SHA, "origin", "refs/heads/main",
+                                     "refs/heads/main", str(repo))
+    real = subprocess.run
+
+    def executar(argv, **kwargs):
+        if argv[-1] == "retomar":
+            assert kwargs["cwd"] == str(repo)
+            return subprocess.CompletedProcess(argv, 0, "encontrado", "")
+        return real(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", executar)
+    assert mod.cmd_retomar(["--todos"]) == 0
+    assert f"{repo}: encontrado" in capsys.readouterr().out

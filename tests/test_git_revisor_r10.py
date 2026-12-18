@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -394,7 +395,7 @@ def _escrever_pedido(repo: Path, sha: str) -> Path:
     pasta.mkdir(parents=True, exist_ok=True)
     caminho = pasta / f"{sha}.json"
     caminho.write_text(json.dumps(
-        {"remote": "origem", "remote_ref": "refs/heads/main",
+        {"pid": os.getpid(), "remote": "origem", "remote_ref": "refs/heads/main",
          "local_ref": "refs/heads/main", "quando": mod.agora_iso()}),
         encoding="utf-8")
     return caminho

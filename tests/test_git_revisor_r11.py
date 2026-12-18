@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import signal
+import os
 import subprocess
 from pathlib import Path
 
@@ -610,7 +611,7 @@ def test_retentar_push_segurado_de_novo_volta_a_esperar(
     pasta = mod.base_dir() / "retentar-push"
     pedido = pasta / f"{sha}.json"
     _escrever_json(pedido,
-                   {"remote": "origem", "remote_ref": "refs/heads/main",
+                   {"pid": os.getpid(), "remote": "origem", "remote_ref": "refs/heads/main",
                     "local_ref": "refs/heads/main",
                     "quando": mod.agora_iso()})
     marcador = mod.MARCADOR_PUSH_SEGURADO
@@ -646,7 +647,7 @@ def test_retentar_push_segurado_de_novo_marcador_no_stdout(
     sha = _commit(repo, {"a.txt": "2\n"}, "feat: v1")
     pedido = mod.base_dir() / "retentar-push" / f"{sha}.json"
     _escrever_json(pedido,
-                   {"remote": "origem", "remote_ref": "refs/heads/main",
+                   {"pid": os.getpid(), "remote": "origem", "remote_ref": "refs/heads/main",
                     "local_ref": "refs/heads/main",
                     "quando": mod.agora_iso()})
     marcador = mod.MARCADOR_PUSH_SEGURADO
@@ -680,7 +681,7 @@ def test_retentar_push_segurado_sempre_esgota_teto(
     sha = _commit(repo, {"a.txt": "2\n"}, "feat: v1")
     pedido = mod.base_dir() / "retentar-push" / f"{sha}.json"
     _escrever_json(pedido,
-                   {"remote": "origem", "remote_ref": "refs/heads/main",
+                   {"pid": os.getpid(), "remote": "origem", "remote_ref": "refs/heads/main",
                     "local_ref": "refs/heads/main",
                     "quando": mod.agora_iso()})
     marcador = mod.MARCADOR_PUSH_SEGURADO
@@ -721,7 +722,7 @@ def test_retentar_push_falha_nao_segurada_notifica_bloqueio(
     sha = _commit(repo, {"a.txt": "2\n"}, "feat: v1")
     pedido = mod.base_dir() / "retentar-push" / f"{sha}.json"
     _escrever_json(pedido,
-                   {"remote": "origem", "remote_ref": "refs/heads/main",
+                   {"pid": os.getpid(), "remote": "origem", "remote_ref": "refs/heads/main",
                     "local_ref": "refs/heads/main",
                     "quando": mod.agora_iso()})
     resultados = [_Proc(1, "", "! [remote rejected] main -> main (reprovado)")]

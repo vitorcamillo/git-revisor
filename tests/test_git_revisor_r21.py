@@ -175,7 +175,7 @@ def _escrever_pedido(repo: Path, sha: str, local_ref: str = "refs/heads/main",
     pasta.mkdir(parents=True, exist_ok=True)
     caminho = pasta / f"{sha}.json"
     caminho.write_text(json.dumps(
-        {"remote": remote, "remote_ref": "refs/heads/main",
+        {"pid": os.getpid(), "remote": remote, "remote_ref": "refs/heads/main",
          "local_ref": local_ref, "quando": mod.agora_iso()}),
         encoding="utf-8")
     return caminho
@@ -579,6 +579,16 @@ def test_ref_criada_durante_a_espera_e_obsoleta(
     assert mod.PUSH_OBSOLETO in capsys.readouterr().out
     assert not sentinela.exists()
     assert mod.ler_relatorio(local) is None
+
+
+def test_somente_principal_nao_rele_vagas_durante_espera(repo, monkeypatch):
+    monkeypatch.setattr(mod, "RELER_VAGAS_S", 0)
+    monkeypatch.setattr(mod, "arquivos_vagas_checks",
+                        lambda: pytest.fail("consultou vagas extras"))
+    with mod.trava_vaga_checks(0, somente_principal=True) as ocupada:
+        assert ocupada
+        with mod.trava_vaga_checks(0.1, somente_principal=True) as livre:
+            assert not livre
 
 
 def test_vaga_sem_arquivo_nao_esconde_dono_das_outras(

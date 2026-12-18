@@ -5062,16 +5062,20 @@ def _disparar_sob_lock(local_sha: str, remote: str, remote_ref: str,
     if retomadas > 0:
         dados["retomadas"] = retomadas
     try:
-        _gravar_pedido(caminho, dados)
+        cache = pasta_cache_repo()
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "origem").write_text(principal, encoding="utf-8")
     except OSError as exc:
-        log(f"retentar-push: não consegui gravar {caminho}: {exc}")
-        return False
+        log(f"retentar-push: não consegui registrar a origem: {exc}")
     try:
         arq_log = (base_dir() / "log.txt").open("a", encoding="utf-8")
     except OSError as exc:
         log(f"retentar-push: não consegui abrir o log: {exc}")
         return False
     try:
+        # Na retomada, só substitua o pedido anterior quando houver PID.
+        if dados_exist is None:
+            _gravar_pedido(caminho, dados)
         # sem env=: o filho herda o ambiente do push original (credenciais,
         # proxies etc.); o push dele passa pelo pre-push de novo, revisando
         # o que faltou
@@ -5081,6 +5085,8 @@ def _disparar_sob_lock(local_sha: str, remote: str, remote_ref: str,
             start_new_session=True, stdin=subprocess.DEVNULL,
             stdout=arq_log, stderr=arq_log, cwd=principal)
     except OSError as exc:
+        if dados_exist is None:
+            caminho.unlink(missing_ok=True)
         log(f"retentar-push: não consegui disparar: {exc}")
         return False
     finally:
@@ -5095,6 +5101,8 @@ def _disparar_sob_lock(local_sha: str, remote: str, remote_ref: str,
         # Não liberar o lock com um filho vivo sem PID no pedido.
         proc.kill()
         proc.wait()
+        if dados_exist is None:
+            caminho.unlink(missing_ok=True)
         log(f"retentar-push: não consegui gravar o PID em {caminho}: {exc}")
         return False
     log(f"retentar-push disparado para {sha7(local_sha)} (pid {proc.pid})")
@@ -5130,7 +5138,7 @@ def _retomar_retentativas_orfas(topo: str) -> int:
         for arq in sorted(pasta.glob("*.json")):
             try:
                 sha = arq.stem
-                if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha):
                     continue
                 dados = _ler_json(arq)
                 if not dados:
@@ -7746,7 +7754,15 @@ def cmd_retentar_push(sha_curto: str) -> int:
     """
     sha = sha_completo(sha_curto)
     caminho = base_dir() / "retentar-push" / f"{sha}.json"
-    dados = _ler_json(caminho)
+    # O pai pode morrer antes de publicar o PID ou outro filho assumir.
+    if not caminho.parent.is_dir():
+        return 1
+    with (caminho.parent / ".retomada.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        dados = _ler_json(caminho)
+        if dados and dados.get("pid") != os.getpid():
+            log(f"retentar-push: pedido {sha7(sha)} não pertence a este processo")
+            return 1
     if not dados:
         log(f"retentar-push: pedido {sha7(sha)} não encontrado em {caminho}")
         return 1

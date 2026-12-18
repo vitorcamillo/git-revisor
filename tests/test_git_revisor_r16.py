@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -76,7 +77,7 @@ def _interceptar_popen(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     disparos: list[dict] = []
 
     class _ProcFalso:
-        pid = 99_999
+        pid = os.getpid()
 
     real_popen = subprocess.Popen
 
