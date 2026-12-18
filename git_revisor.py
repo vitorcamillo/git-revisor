@@ -302,7 +302,7 @@ def base_dir() -> Path:
     return Path(git_comum()) / "revisor"
 
 
-def pasta_cache_repo() -> Path:
+def pasta_cache_repo(*, retomada: bool = False) -> Path:
     """Pasta de cache do repositório: <cache>/git-revisor/<nome>-<hash>.
 
     `nome` é o basename do toplevel reduzido a [A-Za-z0-9._-] (o resto
@@ -311,8 +311,11 @@ def pasta_cache_repo() -> Path:
     `origem` guarda o toplevel para a faxina).
     """
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    nome = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(toplevel()))
     h = hashlib.sha1(git_comum().encode()).hexdigest()[:12]
+    if retomada:
+        # Registro compartilhado, separado das origens usadas pela faxina.
+        return cache / "git-revisor" / f"retomar-{h}.repo"
+    nome = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(toplevel()))
     return cache / "git-revisor" / f"{nome}-{h}"
 
 
@@ -5062,7 +5065,7 @@ def _disparar_sob_lock(local_sha: str, remote: str, remote_ref: str,
     if retomadas > 0:
         dados["retomadas"] = retomadas
     try:
-        cache = pasta_cache_repo()
+        cache = pasta_cache_repo(retomada=True)
         cache.mkdir(parents=True, exist_ok=True)
         (cache / "origem").write_text(principal, encoding="utf-8")
     except OSError as exc:

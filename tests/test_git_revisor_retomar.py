@@ -422,3 +422,32 @@ def test_todos_descobre_agendamento_sem_worktree_persistente(
     monkeypatch.setattr(subprocess, "run", executar)
     assert mod.cmd_retomar(["--todos"]) == 0
     assert f"{repo}: encontrado" in capsys.readouterr().out
+
+
+def test_todos_descobre_agendamento_apos_checks_e_remocao_da_copia(
+        repo, tmp_path, monkeypatch, popen_falso, capsys):
+    copia = tmp_path / "copia"
+    subprocess.run(["git", "worktree", "add", "--detach", str(copia)], check=True)
+    monkeypatch.chdir(copia)
+    sha = mod.git_out(["rev-parse", "HEAD"])
+    monkeypatch.setattr(mod, "worktree_persistente_ativo", lambda topo: True)
+    origem = mod.pasta_cache_repo() / "origem"
+    with mod.worktree_checks(sha, str(copia)):
+        pass
+    assert mod.disparar_retentar_push(sha, "origin", "refs/heads/main", sha, str(copia))
+    antes = origem.read_text(encoding="utf-8")
+    with mod.worktree_checks(sha, str(copia)):
+        pass
+    monkeypatch.chdir(repo)
+    subprocess.run(["git", "worktree", "remove", str(copia)], check=True)
+    real = subprocess.run
+
+    def executar(argv, **kwargs):
+        if argv[-1] == "retomar":
+            return subprocess.CompletedProcess(argv, 0, "encontrado", "")
+        return real(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", executar)
+    assert mod.cmd_retomar(["--todos"]) == 0
+    assert f"{repo}: encontrado" in capsys.readouterr().out
+    assert antes == origem.read_text(encoding="utf-8") == str(copia)
