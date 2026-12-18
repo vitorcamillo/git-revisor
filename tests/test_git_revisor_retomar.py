@@ -6,6 +6,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -111,7 +112,7 @@ def test_pedido_com_pid_morto_e_redisparado(repo, monkeypatch, popen_falso):
 
 def test_pid_vivo_de_retentar_push_do_mesmo_sha_nao_e_tocado(repo, monkeypatch, popen_falso):
     monkeypatch.setattr(mod, "_ler_cmdline", _cmdline(
-        [sys.executable, "/x/git_revisor.py", "retentar-push", SHA]))
+        [sys.executable, str(_ARQUIVO.resolve()), "retentar-push", SHA]))
     arq = _escrever(_base(pid=222))
     antes = arq.read_text(encoding="utf-8")
 
@@ -168,9 +169,30 @@ def test_pedido_sem_pid_de_dez_minutos_atras_e_redisparado(repo, popen_falso):
 
 # ---------------------------------------------------------------- critério 4
 
+def _destacar():
+    subprocess.run(["git", "checkout", "-q", "--detach"], check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    ref = mod.PREFIXO_REF_RETENTAR + sha
+    subprocess.run(["git", "update-ref", ref, sha], check=True)
+    return sha, ref
+
+
+def test_sigterm_preserva_pedido_e_ref(repo, monkeypatch):
+    sha, ref = _destacar()
+    arq = _escrever(_base(local_ref=sha, pid=444), sha)
+    monkeypatch.setattr(mod, "estado_ref_local",
+                        lambda *args: mod._sair_143(signal.SIGTERM, None))
+    with pytest.raises(SystemExit) as exc:
+        mod.cmd_retentar_push(sha)
+    assert exc.value.code == 143
+    assert json.loads(arq.read_text())["pid"] == 444
+    assert subprocess.check_output(["git", "rev-parse", ref], text=True).strip() == sha
+
+
 def test_tres_retomadas_desiste_e_avisa(repo, monkeypatch, popen_falso, avisos):
     monkeypatch.setattr(mod, "_ler_cmdline", _cmdline(None))
-    arq = _escrever(_base(pid=444, retomadas=3))
+    sha, ref = _destacar()
+    arq = _escrever(_base(local_ref=sha, pid=444, retomadas=3), sha)
 
     assert mod.retomar_retentativas_orfas(str(repo)) == 0
 
@@ -178,8 +200,9 @@ def test_tres_retomadas_desiste_e_avisa(repo, monkeypatch, popen_falso, avisos):
     assert len(avisos) == 1
     titulo, msg = avisos[0]
     assert titulo == "Push segue segurado"
-    assert mod.sha7(SHA) in msg
+    assert mod.sha7(sha) in msg
     assert not arq.exists()
+    assert subprocess.check_output(["git", "rev-parse", ref], text=True).strip() == sha
 
 
 # ---------------------------------------------------------------- critério 5
@@ -202,9 +225,12 @@ def test_lock_travado_por_outro_fd_retorna_zero(repo, monkeypatch, popen_falso):
 
 def test_cmd_retomar_todos_uma_vez_por_git_common_dir(repo, tmp_path, monkeypatch,
                                                       capsys):
+    outro = tmp_path / "outro"
+    subprocess.run(["git", "init", "-q", str(outro)], check=True)
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
     cache = tmp_path / "cache" / "git-revisor"
     for nome, origem in (("a-1", str(repo)), ("b-2", str(repo)),
-                         ("c-3", str(tmp_path / "sumiu"))):
+                         ("c-3", str(tmp_path / "sumiu")), ("d-4", str(outro))):
         pasta = cache / nome
         pasta.mkdir(parents=True)
         (pasta / "origem").write_text(origem + "\n", encoding="utf-8")
@@ -214,6 +240,7 @@ def test_cmd_retomar_todos_uma_vez_por_git_common_dir(repo, tmp_path, monkeypatc
 
     def run_falso(argv, *args, **kwargs):
         if argv[-1:] == ["retomar"]:
+            assert "GIT_DIR" not in kwargs["env"]
             chamadas.append((list(argv), kwargs.get("cwd")))
             return subprocess.CompletedProcess(argv, 0, "retomar: 0 retentativa(s) retomada(s)\n", "")
         return real_run(argv, *args, **kwargs)
@@ -222,7 +249,7 @@ def test_cmd_retomar_todos_uma_vez_por_git_common_dir(repo, tmp_path, monkeypatc
 
     assert mod.cmd_retomar(["--todos"]) == 0
 
-    assert len(chamadas) == 1
+    assert [cwd for _, cwd in chamadas] == [str(repo), str(outro)]
     argv, cwd = chamadas[0]
     assert argv[1:] == [str(Path(mod.__file__).resolve()), "retomar"]
     assert cwd == str(repo)
@@ -264,3 +291,41 @@ def test_retomar_retentativas_orfas_nunca_levanta(repo, monkeypatch):
 
     monkeypatch.setattr(mod, "_retomar_retentativas_orfas", explode)
     assert mod.retomar_retentativas_orfas(str(repo)) == 0
+
+
+def test_desligado_nao_retoma(repo, monkeypatch, popen_falso):
+    monkeypatch.setattr(mod, "habilitado", lambda: False)
+    monkeypatch.setattr(mod, "_ler_cmdline", _cmdline(None))
+    arq = _escrever(_base(pid=111))
+    antes = arq.read_bytes()
+    assert mod.cmd_status(None) == 0
+    assert mod.cmd_retomar([]) == 0
+    assert not popen_falso
+    assert arq.read_bytes() == antes
+
+
+@pytest.mark.parametrize("argv", [
+    ["git", "log", "--grep", "retentar-push", SHA],
+    [sys.executable, "outro.py", "retentar-push", SHA],
+    [sys.executable, "/outro/git_revisor.py", "retentar-push", SHA],
+    [sys.executable, str(_ARQUIVO.resolve()), "retentar-push", SHA[:7]],
+    [sys.executable, str(_ARQUIVO.resolve()), SHA, "retentar-push"],
+])
+def test_pid_com_argumentos_invalidos(monkeypatch, argv):
+    monkeypatch.setattr(mod, "_ler_cmdline", _cmdline(argv))
+    assert not mod._pid_retentar_vivo(111, SHA)
+
+
+def test_agendamento_bloqueia_retomada_antes_do_pid(repo, monkeypatch, popen_falso):
+    gravar = mod._gravar_pedido
+
+    def gravar_e_retomar(caminho, dados):
+        gravar(caminho, dados)
+        if "pid" not in dados:
+            monkeypatch.setattr(mod, "_recente_sem_pid", lambda quando: False)
+            assert mod.retomar_retentativas_orfas(str(repo)) == 0
+
+    monkeypatch.setattr(mod, "_gravar_pedido", gravar_e_retomar)
+    assert mod.disparar_retentar_push(SHA, "origin", "refs/heads/main",
+                                     "refs/heads/main", str(repo))
+    assert len(popen_falso) == 1

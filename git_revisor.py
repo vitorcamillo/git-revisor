@@ -5003,15 +5003,32 @@ def _pid_retentar_vivo(pid: int, sha: str) -> bool:
         return False
     except OSError:
         return True  # na dúvida, não redisparar
-    if "retentar-push" not in argv:
-        return False
-    return any(sha.startswith(a) or a.startswith(sha)
-               for a in argv if a and a != "retentar-push")
+    return (len(argv) == 4 and argv[1] == str(Path(__file__).resolve())
+            and argv[2:] == ["retentar-push", sha])
+
+
+def _gravar_pedido(caminho: Path, dados: dict) -> None:
+    tmp = caminho.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dados, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(caminho)
 
 
 def disparar_retentar_push(local_sha: str, remote: str, remote_ref: str,
-                           local_ref: str, topo: str, *,
-                           retomadas: int = 0, quando: str | None = None) -> bool:
+                           local_ref: str, topo: str) -> bool:
+    pasta = base_dir() / "retentar-push"
+    try:
+        pasta.mkdir(parents=True, exist_ok=True)
+        with (pasta / ".retomada.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return _disparar_sob_lock(local_sha, remote, remote_ref, local_ref, topo)
+    except OSError as exc:
+        log(f"retentar-push: falha ao agendar: {exc}")
+        return False
+
+
+def _disparar_sob_lock(local_sha: str, remote: str, remote_ref: str,
+                       local_ref: str, topo: str, *,
+                       retomadas: int = 0, quando: str | None = None) -> bool:
     """Agenda a retentativa do push segurado; True se disparou ou já há uma.
 
     Grava o pedido em retentar-push/<local_sha>.json e dispara
@@ -5030,13 +5047,7 @@ def disparar_retentar_push(local_sha: str, remote: str, remote_ref: str,
             log(f"retentar-push: não consegui segurar {sha7(local_sha)}: "
                 f"{p.stderr.strip()[:200]}")
             return False
-    pasta = base_dir() / "retentar-push"
-    try:
-        pasta.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        log(f"retantar-push: não consegui criar {pasta}: {exc}")
-        return False
-    caminho = pasta / f"{local_sha}.json"
+    caminho = base_dir() / "retentar-push" / f"{local_sha}.json"
     dados_exist = _ler_json(caminho)
     if dados_exist:
         pid = dados_exist.get("pid")
@@ -5050,8 +5061,7 @@ def disparar_retentar_push(local_sha: str, remote: str, remote_ref: str,
     if retomadas > 0:
         dados["retomadas"] = retomadas
     try:
-        caminho.write_text(json.dumps(dados, ensure_ascii=False) + "\n",
-                           encoding="utf-8")
+        _gravar_pedido(caminho, dados)
     except OSError as exc:
         log(f"retentar-push: não consegui gravar {caminho}: {exc}")
         return False
@@ -5079,8 +5089,7 @@ def disparar_retentar_push(local_sha: str, remote: str, remote_ref: str,
             pass
     try:
         dados["pid"] = proc.pid
-        caminho.write_text(json.dumps(dados, ensure_ascii=False) + "\n",
-                           encoding="utf-8")
+        _gravar_pedido(caminho, dados)
     except OSError:
         pass
     log(f"retentar-push disparado para {sha7(local_sha)} (pid {proc.pid})")
@@ -5147,7 +5156,7 @@ def _retomar_retentativas_orfas(topo: str) -> int:
                     arq.unlink(missing_ok=True)
                     continue
                 quando = dados.get("quando")
-                if disparar_retentar_push(
+                if _disparar_sob_lock(
                         sha, remote, remote_ref, local_ref, topo,
                         retomadas=n + 1,
                         quando=quando if isinstance(quando, str) else None):
@@ -5175,6 +5184,8 @@ def retomar_retentativas_orfas(topo: str) -> int:
     levanta exceção: falhas vão para o log.
     """
     try:
+        if not habilitado():
+            return 0
         return _retomar_retentativas_orfas(topo)
     except Exception as exc:
         try:
@@ -5200,7 +5211,7 @@ def _retomar_todos() -> int:
             continue
         try:
             p = subprocess.run(
-                ["git", "rev-parse", "--git-common-dir"], cwd=origem,
+                ["git", "rev-parse", "--git-common-dir"], cwd=origem, env=env_limpo(),
                 timeout=30, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True)
             if p.returncode != 0 or not p.stdout.strip():
@@ -5214,7 +5225,7 @@ def _retomar_todos() -> int:
         try:
             p = subprocess.run(
                 [sys.executable, str(Path(__file__).resolve()), "retomar"],
-                cwd=origem, timeout=120, stdin=subprocess.DEVNULL,
+                cwd=origem, env=env_limpo(), timeout=120, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True)
             saida = p.stdout.strip() or p.stderr.strip() or f"código {p.returncode}"
         except (OSError, subprocess.SubprocessError) as exc:
@@ -7726,7 +7737,7 @@ def cmd_retentar_push(sha_curto: str) -> int:
     pelo hook (marcador retentável), volta ao laço de espera dentro do mesmo
     prazo e até `MAX_SEGURADAS_RETENTAR` vezes seguidas, sem notificar erro;
     só falha que não seja segurado-retentável (reprovação real, erro de rede)
-    notifica "Push ainda bloqueado". Sempre apaga o pedido ao final.
+    notifica "Push ainda bloqueado". Preserva o pedido em caso de interrupção.
     """
     sha = sha_completo(sha_curto)
     caminho = base_dir() / "retentar-push" / f"{sha}.json"
@@ -7769,6 +7780,7 @@ def cmd_retentar_push(sha_curto: str) -> int:
     fim = inicio + horas * 3600
     seguradas = 0
     paciencia_logada = False
+    interrompido = False
     aviso_global = marcar_check_esperando()
     try:
         while True:
@@ -7893,13 +7905,17 @@ def cmd_retentar_push(sha_curto: str) -> int:
                           f"Push ainda bloqueado: {ultimas}"[:500])
                 return 1
             time.sleep(60)
+    except (SystemExit, KeyboardInterrupt):
+        interrompido = True
+        raise
     finally:
-        try:
-            caminho.unlink()
-        except OSError:
-            pass
-        if destacado:
-            git(["update-ref", "-d", f"{PREFIXO_REF_RETENTAR}{sha}"], cwd=topo)
+        if not interrompido:
+            try:
+                caminho.unlink()
+            except OSError:
+                pass
+            if destacado:
+                git(["update-ref", "-d", f"{PREFIXO_REF_RETENTAR}{sha}"], cwd=topo)
         if aviso_global is not None:
             _apagar_aviso(aviso_global)
 
