@@ -944,6 +944,11 @@ def vagas_checks() -> int:
     return max(1, min(8, valor))
 
 
+# Quem espera vaga relê `revisor.vagasChecks` neste intervalo: aumentar
+# o número pelo painel libera a espera em curso sem reiniciar o push.
+RELER_VAGAS_S = 2.0
+
+
 def arquivos_vagas_checks() -> list[Path]:
     """Arquivos das vagas do lock de checks (vaga 0 é `arquivo_trava_checks()`)."""
     base = arquivo_trava_checks()
@@ -993,7 +998,18 @@ def trava_vaga_checks(timeout_s: float | None, *,
             caminho.parent.mkdir(parents=True, exist_ok=True)
             abertos.append(caminho.open("w"))
         fim = None if timeout_s is None else time.monotonic() + timeout_s
+        releitura = time.monotonic() + RELER_VAGAS_S
         while True:
+            # `revisor.vagasChecks` mudou com a espera em curso: abre ou
+            # fecha vagas extras (nenhuma está segura aqui; a 0 fica sempre)
+            if not somente_principal and time.monotonic() >= releitura:
+                releitura = time.monotonic() + RELER_VAGAS_S
+                atuais = arquivos_vagas_checks()
+                while len(abertos) > len(atuais):
+                    abertos.pop().close()
+                for caminho in atuais[len(abertos):]:
+                    caminho.parent.mkdir(parents=True, exist_ok=True)
+                    abertos.append(caminho.open("w"))
             # fora da vez: não disputa nenhuma vaga nesta volta
             if not primeiro_da_fila(fila):
                 if fim is not None and time.monotonic() >= fim:

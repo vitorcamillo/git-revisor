@@ -209,3 +209,31 @@ def test_trava_vaga_falha_ao_abrir_fecha_ja_abertos(monkeypatch):
         with mod.trava_vaga_checks(0):
             pass
     assert arq.fechado is True
+
+
+def test_espera_rele_vagas_e_pega_a_nova(monkeypatch):
+    """Vaga 0 presa e 1 vaga: subir `vagasChecks` para 2 durante a espera libera."""
+    valores = iter(["1"])
+    monkeypatch.setattr(mod, "RELER_VAGAS_S", 0.0)
+    monkeypatch.setattr(
+        mod, "cfg",
+        lambda chave, padrao="": next(valores, "2") if chave == "vagasChecks" else padrao)
+    monkeypatch.setattr(mod, "carga_ok", lambda: True)
+    monkeypatch.setattr(mod, "mem_disponivel_mb", lambda: 999999)
+    with mod.trava(None, arquivo=mod.arquivo_trava_checks()):
+        with mod.trava_vaga_checks(2.0) as livre:
+            assert livre is True
+
+
+def test_espera_rele_vagas_e_fecha_a_extra(monkeypatch):
+    """Vaga 0 presa e 2 vagas: baixar para 1 durante a espera não usa a extra."""
+    valores = iter(["2"])
+    monkeypatch.setattr(mod, "RELER_VAGAS_S", 0.0)
+    monkeypatch.setattr(
+        mod, "cfg",
+        lambda chave, padrao="": next(valores, "1") if chave == "vagasChecks" else padrao)
+    monkeypatch.setattr(mod, "carga_ok", lambda: True)
+    monkeypatch.setattr(mod, "mem_disponivel_mb", lambda: 999999)
+    with mod.trava(None, arquivo=mod.arquivo_trava_checks()):
+        with mod.trava_vaga_checks(0.5) as livre:
+            assert livre is False
