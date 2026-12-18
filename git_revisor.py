@@ -2340,7 +2340,8 @@ def intencao_commits(shas: list[str], ponta: str | None = None,
     (`.revisor/errata.md`), acrescenta o bloco da errata DEPOIS do corte
     dos blocos de mensagens: a errata é limitada a MAX_ERRATA e entra
     inteira, para não ser cortada em lote grande. Os critérios de aceite
-    (`aceite_de or shas`, mensagens COMPLETAS) entram entre as mensagens
+    (`shas` quando `aceite_de` é None; senão `aceite_de`, que pode ser
+    vazio = nenhum critério; mensagens COMPLETAS) entram entre as mensagens
     e a errata, sob o marcador MARCADOR_ACEITE.
     """
     blocos = []
@@ -2353,7 +2354,7 @@ def intencao_commits(shas: list[str], ponta: str | None = None,
         aviso = "(…)"
         limite = MAX_INTENCAO - len(aviso.encode("utf-8"))
         texto = dados[:limite].decode("utf-8", "ignore") + aviso
-    aceite = aceite_commits(aceite_de or shas)
+    aceite = aceite_commits(shas if aceite_de is None else aceite_de)
     if aceite:
         texto += f"\n{MARCADOR_ACEITE}\n{aceite}"
     if ponta:
@@ -4849,6 +4850,184 @@ def revisar_diff(base: str, ponta: str, topo: str, commits: str,
     return veredito, saida, familias
 
 
+# Teto da lista de linhas alteradas da revisão ancorada; acima disso a
+# revisão volta a ser completa (lista grande demais não ancora nada).
+MAX_LINHAS_ALTERADAS = 4_000
+
+
+def ancora_ativa(topo: str | None = None) -> bool:
+    """`revisor.ancora` (padrão true); só `false` desliga a revisão ancorada."""
+    p = git(["config", "--get", "revisor.ancora"], cwd=topo)
+    valor = p.stdout.strip() if p.returncode == 0 else ""
+    return (valor or "true").lower() != "false"
+
+
+def _arquivo_ancora(base: str, ponta: str) -> Path:
+    """Registro da reprovação do par de árvores base→ponta."""
+    return base_dir() / "ancoras" / f"{arvore_de(base)}-{arvore_de(ponta)}.json"
+
+
+def gravar_ancora(base: str, ponta: str, relatorio: str) -> None:
+    """Registra a reprovação por IA de base→ponta (atômico; nunca levanta).
+
+    O relatório é cortado em MAX_RELATORIO bytes UTF-8. Só reprovação da
+    IA vira âncora: relatório de check nunca é gravado aqui.
+    """
+    try:
+        arquivo = _arquivo_ancora(base, ponta)
+        arquivo.parent.mkdir(parents=True, exist_ok=True)
+        texto = relatorio.encode("utf-8")[:MAX_RELATORIO].decode("utf-8", "ignore")
+        dados = {"quando": agora_iso(), "base": base, "ponta": ponta,
+                 "relatorio": texto}
+        # temporário por processo: dois gravadores nunca trocam o .tmp um do outro
+        temporario = arquivo.parent / f"{arquivo.name}.{os.getpid()}.tmp"
+        temporario.write_text(json.dumps(dados, ensure_ascii=False) + "\n",
+                              encoding="utf-8")
+        os.replace(temporario, arquivo)
+    except Exception as exc:
+        log(f"âncora não gravada: {exc}")
+
+
+def ler_ancora(base: str, ponta: str) -> str | None:
+    """Relatório da reprovação registrada para base→ponta; None se não houver."""
+    try:
+        dados = json.loads(_arquivo_ancora(base, ponta).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    relatorio = dados.get("relatorio") if isinstance(dados, dict) else None
+    return relatorio if isinstance(relatorio, str) and relatorio.strip() else None
+
+
+def _caminho_do_cabecalho(resto: str) -> str | None:
+    """Caminho b/ de `a/X b/Y`; com X == Y vale mesmo com " b/" dentro do nome."""
+    meio, impar = divmod(len(resto) - 5, 2)
+    if (not impar and resto.startswith("a/") and resto[2 + meio:5 + meio] == " b/"
+            and resto[2:2 + meio] == resto[5 + meio:]):
+        return resto[5 + meio:]
+    m = re.match(r"a/(.*) b/(.*)$", resto)
+    return m.group(2) if m else None
+
+
+def linhas_alteradas(base: str, ponta: str) -> str | None:
+    """Linhas novas/alteradas de base→ponta, por arquivo, na versão da ponta.
+
+    Uma linha por arquivo: `caminho: 10-12, 40, remoção após a linha 55`
+    (`arquivo removido`, `binário alterado` ou `sem mudança de linhas`
+    quando couber). "" se nada mudou; None se o git falhar ou o texto
+    passar de MAX_LINHAS_ALTERADAS bytes.
+    """
+    p = git(["-c", "core.quotePath=false", "diff", "-U0", "--no-color",
+             "--no-ext-diff", base, ponta])
+    if p.returncode != 0:
+        return None
+    arquivos: dict[str, list[str]] = {}
+    atual: str | None = None
+    removido = False
+    do_cabecalho = False
+    em_cabecalho = False
+    for linha in p.stdout.splitlines():
+        if linha.startswith("diff --git "):
+            atual = _caminho_do_cabecalho(linha[len("diff --git "):])
+            if atual is None:
+                return None  # caminho citado pelo git: a revisão volta a ser completa
+            removido = False
+            em_cabecalho = True
+            do_cabecalho = atual not in arquivos
+            arquivos.setdefault(atual, [])
+        elif linha.startswith("@@"):
+            em_cabecalho = False
+            m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", linha)
+            if removido or not m:
+                continue
+            inicio = int(m.group(1))
+            qtd = int(m.group(2)) if m.group(2) is not None else 1
+            if qtd == 0:
+                trecho = f"remoção após a linha {inicio}"
+            elif qtd == 1:
+                trecho = str(inicio)
+            else:
+                trecho = f"{inicio}-{inicio + qtd - 1}"
+            arquivos[atual].append(trecho)
+        elif not em_cabecalho:
+            continue  # linha de conteúdo do hunk: "+++ b/x" ali é texto do arquivo
+        elif linha == "+++ /dev/null":
+            arquivos[atual] = ["arquivo removido"]
+            removido = True
+        elif linha.startswith(("+++ b/", "rename to ")):
+            # o nome real corrige o do cabeçalho; git põe TAB após nome com espaço no +++
+            nome = (linha[6:] if linha[0] == "+" else linha[10:]).removesuffix("\t")
+            if nome != atual and do_cabecalho and not arquivos.get(atual):
+                arquivos.pop(atual, None)  # cabeçalho ambíguo: rename com " b/" no nome
+            atual = nome
+            arquivos.setdefault(atual, [])
+        elif linha.startswith("Binary files "):
+            if linha.endswith(" and /dev/null differ"):
+                arquivos[atual] = ["arquivo removido"]
+            else:
+                arquivos[atual].append("binário alterado")
+    linhas = [f"{caminho}: {', '.join(trechos) or 'sem mudança de linhas'}"
+              for caminho, trechos in arquivos.items()]
+    texto = "\n".join(linhas)
+    if len(texto.encode("utf-8")) > MAX_LINHAS_ALTERADAS:
+        return None
+    return texto
+
+
+def buscar_ancora(shas: list[str], base: str, topo: str | None = None,
+                  ponta: str | None = None) -> tuple[str, str, str] | None:
+    """Âncora mais recente entre `shas` (do mais novo ao mais antigo) com a mesma base.
+
+    Devolve (sha ancorado, relatório anterior, linhas alteradas desde ele
+    até `ponta`, a ponta do diff revisado; padrão `shas[-1]`)
+    ou None: sem âncora, `revisor.ancora=false`, ou lista de linhas
+    indisponível/grande demais (aí a revisão volta a ser completa).
+    """
+    if not shas or not ancora_ativa(topo):
+        return None
+    try:
+        if not (base_dir() / "ancoras").is_dir():
+            return None
+    except Exception:
+        return None
+    ponta = ponta or shas[-1]
+    for sha in reversed(shas):
+        try:
+            relatorio = ler_ancora(base, sha)
+        except Exception:
+            relatorio = None
+        if relatorio is None:
+            continue
+        linhas = linhas_alteradas(sha, ponta)
+        if linhas is None:
+            log(f"âncora {sha7(sha)} ignorada: linhas alteradas grandes demais")
+            return None
+        return sha, relatorio, linhas
+    return None
+
+
+def kw_ancorado(ancora: tuple[str, str, str] | None, shas: list[str],
+                ponta: str) -> dict:
+    """Argumentos extras de `revisar_diff` para a revisão ancorada.
+
+    Sem âncora: {} (revisão completa). Com âncora: o relatório anterior
+    entra como `relatorio_anterior` (modo correção: só reprova achado
+    anterior não resolvido, ALTA/MEDIA novo nas linhas alteradas ou ALTA
+    em qualquer ponto), a lista de linhas como `delta_correcao`, e a
+    intenção só cobra o aceite dos commits DEPOIS do ancorado.
+    """
+    if ancora is None:
+        return {}
+    sha, relatorio, linhas = ancora
+    depois = shas[shas.index(sha) + 1:] if sha in shas else []
+    cabecalho = ("Linhas novas ou alteradas desde a revisão anterior "
+                 f"({sha7(sha)}; arquivo: intervalos na versão atual):\n")
+    return {
+        "relatorio_anterior": relatorio,
+        "delta_correcao": cabecalho + (linhas or "(nenhuma linha mudou desde a revisão anterior)"),
+        "intencao": intencao_commits(shas, ponta=ponta, aceite_de=depois),
+    }
+
+
 # ------------------------------------------------------------------- hooks
 
 def hook_pre_commit() -> int:
@@ -5622,13 +5801,26 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                                      "aprovação reaproveitada por patch",
                                      set())
     else:
+        base_ia = pai1_ou_vazio(novos_ia[0])
+        ancora = buscar_ancora(novos_ia, base_ia, topo, ponta=local_sha)
+        extra = kw_ancorado(ancora, novos_ia, local_sha)
+        if ancora is not None:
+            log(f"revisão ancorada na reprovação de {sha7(ancora[0])}")
+            print("revisor: revisão ancorada na reprovação anterior de "
+                  f"{sha7(ancora[0])} (só achado não resolvido, problema novo "
+                  "nas linhas alteradas ou ALTA)")
+        intencao = (extra.pop("intencao") if "intencao" in extra
+                    else intencao_commits(novos_ia, ponta=local_sha))
         veredito, saida, familias = revisar_diff(
-            pai1_ou_vazio(novos_ia[0]), local_sha, topo,
+            base_ia, local_sha, topo,
             resumo_commits(novos_ia),
             contexto=(resumo_commits(contexto_ia) if contexto_ia else None),
             risco_alto=caminhos_alto if risco == "alto" else None,
-            intencao=intencao_commits(novos_ia, ponta=local_sha),
-            evidencia=evidencia_gate(local_sha))
+            intencao=intencao,
+            evidencia=evidencia_gate(local_sha),
+            **extra)
+        if veredito == "REPROVADO":
+            gravar_ancora(base_ia, local_sha, saida)
     familias_ia = set(familias)
     familias = set(familias) | {
         f for _, dados in herdados for f in dados["familia"].split(",") if f}
@@ -5656,14 +5848,30 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                 risco_grupo, altos_grupo = classificar_risco(
                     base_grupo, ponta_grupo)
                 contexto_grupo = [*contexto_ia, *aprovados_antes]
+                ancora_grupo = buscar_ancora(grupo, base_grupo, topo,
+                                             ponta=ponta_grupo)
+                extra_grupo = kw_ancorado(ancora_grupo, grupo, ponta_grupo)
+                if ancora_grupo is not None:
+                    log("revisão ancorada na reprovação de "
+                        f"{sha7(ancora_grupo[0])} (grupo {indice}/{len(grupos)})")
+                    print("revisor: revisão ancorada na reprovação anterior de "
+                          f"{sha7(ancora_grupo[0])} (grupo {indice}/{len(grupos)}; "
+                          "só achado não resolvido, problema novo nas linhas "
+                          "alteradas ou ALTA)")
+                intencao_grupo = (
+                    extra_grupo.pop("intencao") if "intencao" in extra_grupo
+                    else intencao_commits(grupo, ponta=ponta_grupo))
                 veredito_grupo, saida_grupo, familias_grupo = revisar_diff(
                     base_grupo, ponta_grupo, topo, resumo_commits(grupo),
                     contexto=(resumo_commits(contexto_grupo)
                               if contexto_grupo else None),
                     risco_alto=(altos_grupo
                                 if risco_grupo == "alto" else None),
-                    intencao=intencao_commits(grupo, ponta=ponta_grupo),
-                    evidencia=evidencia_gate(ponta_grupo))
+                    intencao=intencao_grupo,
+                    evidencia=evidencia_gate(ponta_grupo),
+                    **extra_grupo)
+                if veredito_grupo == "REPROVADO":
+                    gravar_ancora(base_grupo, ponta_grupo, saida_grupo)
                 if ia_primeiro and veredito_grupo != "APROVADO":
                     log(f"check completo evitado: IA {veredito_grupo} "
                         "antes do check")
@@ -6828,6 +7036,7 @@ def fluxo_correcao(sha_original: str, relatorio: str, topo: str,
                 return integrar_correcao(sha_original, anterior, topo)
         elif veredito_ant == "REPROVADO":
             salvar_relatorio(anterior, saida_ant)
+            gravar_ancora(base_original, anterior, saida_ant)
             relatorio = saida_ant
             sha_atual = anterior
             corrigidos = [anterior]
@@ -6901,6 +7110,8 @@ def fluxo_correcao(sha_original: str, relatorio: str, topo: str,
             aprovar_correcao(novo, corrigidos, lote, saida, familias,
                              sha_original=sha_original, topo=topo)
             return integrar_correcao(sha_original, novo, topo)
+        if veredito == "REPROVADO":
+            gravar_ancora(base_original, novo, saida)
         salvar_relatorio(novo, saida)
         relatorio = saida
         sha_atual = novo
@@ -10907,7 +11118,7 @@ def faxina_repo(topo: str) -> dict[str, int]:
             base = None
         if base is not None:
             for sub in ("relatorios", "aprovados", "checks-ok", "partes",
-                        "arvores", "deteccao", "aprovados-patch"):
+                        "arvores", "deteccao", "aprovados-patch", "ancoras"):
                 try:
                     pasta = base / sub
                     if not pasta.is_dir():

@@ -132,6 +132,7 @@ Os checks determinísticos e o comportamento por repositório saem da configura�
 | `revisor.qaCorrigir` | `true` | Com `false`, desliga a correção automática do QA. |
 | `revisor.baixoRisco` / `revisor.altoRisco` | — | Globs extras que se somam às listas internas de triagem por risco. |
 | `revisor.rodadas` | `2` | Máximo de tentativas de correção do worker. |
+| `revisor.ancora` | `true` | Com `false`, o push seguinte a uma reprovação volta a revisar o intervalo inteiro do zero, sem o relatório anterior. |
 
 Exemplos:
 
@@ -150,6 +151,7 @@ git config revisor.autopush true
 - Checks determinísticos, como testes e lint, rodam em worktrees do commit. Por padrão, o projeto tenta detectar testes conhecidos; também é possível configurar comandos por repositório. Uma falha de check reprova a mudança.
 - Mudanças classificadas como baixo risco podem passar sem revisão de IA, mas os checks configurados ou detectados continuam sendo considerados.
 - Quando há reprovação, o worker prepara uma correção isolada em worktree. A correção também passa pelos checks e por uma revisão independente antes de ser aceita.
+- Revisão ancorada: toda reprovação da IA (push, grupo ou rodada de correção) fica registrada por par de árvores em `.git/revisor/ancoras/`. O push seguinte que ainda contém o commit reprovado, sobre a mesma base, é revisado com o relatório anterior e a lista das linhas alteradas desde ele: reprova só por achado anterior não resolvido, problema novo nas linhas alteradas ou ALTA em qualquer ponto, e cobra o `Aceite:` apenas dos commits posteriores. Sem registro, com outra base ou com mudança grande demais, a revisão é completa.
 - O pre-push também bloqueia o envio quando o `gitleaks` encontra possível segredo no histórico do push.
 - Critérios de aceite: uma seção `Aceite:` no corpo da mensagem do commit (cabeçalho sozinho na linha, itens `1.`, `1)`, `-` ou `*`, linha em branco encerra) é entregue ao revisor de IA. Critério não atendido pelo diff reprova o push e o relatório traz `ACEITE: atendidos/conferidos` (critério que o revisor não consegue conferir não vira achado). Limites: mudança só de baixo risco não passa pela IA, e em diff dividido em várias partes uma conferência final confere no repositório os critérios que nenhuma parte reprovou.
 - Commits grandes demais para revisão automática exigem revisão manual. Consulte `git revisor status` para ver o estado e os relatórios disponíveis.

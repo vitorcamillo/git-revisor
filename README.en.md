@@ -131,6 +131,7 @@ Deterministic checks and per-repository behavior come from the local Git configu
 | `revisor.qa` | `true` | With `false`, turns the client QA off in this repository. |
 | `revisor.baixoRisco` / `revisor.altoRisco` | — | Extra globs added to the built-in risk triage lists. |
 | `revisor.rodadas` | `2` | Maximum worker fix attempts. |
+| `revisor.ancora` | `true` | With `false`, the push after a rejection reviews the whole range from scratch again, without the previous report. |
 
 Examples:
 
@@ -147,6 +148,7 @@ git config revisor.autopush true
 - Deterministic checks, such as tests and lint, run in worktrees of the commit. By default, the project tries to detect known tests; commands can also be configured per repository. A failing check rejects the change.
 - Changes classified as low risk may pass without AI review, but the configured or detected checks still apply.
 - When a review fails, the worker prepares an isolated fix in a worktree. The fix also goes through the checks and an independent review before being accepted.
+- Anchored review: every AI rejection (push, group, or fix round) is recorded per tree pair in `.git/revisor/ancoras/`. The next push that still contains the rejected commit, on the same base, is reviewed with the previous report and the list of lines changed since then: it fails only for an unresolved earlier finding, a new problem in the changed lines, or a HIGH (ALTA) anywhere, and it checks the `Aceite:` criteria of later commits only. With no record, another base, or a change too large, the review is complete.
 - Pre-push also blocks sending when `gitleaks` finds a possible secret in the push history.
 - Acceptance criteria: an `Aceite:` section in the commit message body (header alone on its line, items `1.`, `1)`, `-` or `*`, a blank line ends it) is handed to the AI reviewer. A criterion not met by the diff fails the push, and the report shows `ACEITE: met/checked` (a criterion the reviewer cannot check is not a finding). Limits: a low-risk-only change does not go through the AI, and in a diff split into several parts a final check verifies in the repository the criteria that no part failed.
 - Commits too large for automatic review require manual review. Run `git revisor status` to see the state and the available reports.
