@@ -82,6 +82,7 @@ def test_ancora_por_arvore_encontra_sha_amendado(repo: Path) -> None:
     assert novo != sha
     assert mod.arvore_de(novo) == mod.arvore_de(sha)
     assert mod.ler_ancora(base, novo) == "relatório por árvore"
+    assert mod.buscar_ancora([novo], base) == (novo, "relatório por árvore", "")
 
 
 # ------------------------------------------------------------ linhas_alteradas
@@ -111,9 +112,10 @@ def test_linhas_alteradas_arquivo_novo(repo: Path) -> None:
     assert mod.linhas_alteradas(base, ponta) == "novo.txt: 1-2"
 
 
-def test_linhas_alteradas_arquivo_removido(repo: Path) -> None:
+@pytest.mark.parametrize("conteudo", ["a\nb\n", ""])
+def test_linhas_alteradas_arquivo_removido(repo: Path, conteudo: str) -> None:
     """Arquivo removido aparece como `nome: arquivo removido`."""
-    base = _commit(repo, {"vai.txt": "a\nb\n", "fica.txt": "z\n"}, "base")
+    base = _commit(repo, {"vai.txt": conteudo, "fica.txt": "z\n"}, "base")
     (repo / "vai.txt").unlink()
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "remove")
@@ -153,6 +155,32 @@ def _historico_com_ancoras(repo: Path) -> tuple[str, str, str, str]:
     mod.gravar_ancora(base, c1, "rel um")
     mod.gravar_ancora(base, c2, "rel dois")
     return base, c1, c2, c3
+
+
+def test_timeout_do_delta_volta_a_revisao_completa(repo, monkeypatch):
+    base, c1, c2, c3 = _historico_com_ancoras(repo)
+    git = mod.git
+
+    def timeout(args, **kwargs):
+        if "-U0" in args:
+            raise subprocess.TimeoutExpired("git", 30)
+        return git(args, **kwargs)
+
+    monkeypatch.setattr(mod, "git", timeout)
+    assert mod.linhas_alteradas(c2, c3) is None
+    assert mod.buscar_ancora([c1, c2, c3], base) is None
+
+
+def test_restaurar_arvore_preserva_aceite_posterior(repo):
+    base, c1, c2, c3 = _historico_com_aceite(repo)
+    mod.gravar_ancora(base, c2, "relatório")
+    (repo / "c.txt").unlink()
+    c4 = _commit(repo, {}, "restaura\n\nAceite:\n1. critério quatro")
+    shas = [c1, c2, c3, c4]
+    ancora = mod.buscar_ancora(shas, base)
+    assert ancora == (c2, "relatório", "")
+    aceite = mod.aceite_da_intencao(mod.kw_ancorado(ancora, shas, c4)["intencao"])
+    assert "critério três" in aceite and "critério quatro" in aceite
 
 
 def test_buscar_ancora_devolve_o_mais_novo(repo: Path) -> None:

@@ -1129,20 +1129,39 @@ def reset_de_cota(stderr: str) -> int | None:
 
 def marcar_sem_cota(familia: str, ate: int) -> None:
     """Registra que `familia` está sem cota até o epoch `ate` (escrita atômica)."""
+    _atualizar_cota(familia, ate)
+
+
+def _atualizar_cota(familia: str, ate: int | None) -> None:
+    """Serializa marcação e limpeza entre threads e processos."""
     try:
         caminho = arquivo_cota_workers()
         caminho.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            dados = json.loads(caminho.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            dados = {}
-        if not isinstance(dados, dict):
-            dados = {}
-        dados[familia] = int(ate)
-        temporario = caminho.parent / (caminho.name + ".tmp")
-        temporario.write_text(json.dumps(dados, ensure_ascii=False) + "\n",
-                              encoding="utf-8")
-        os.replace(temporario, caminho)
+        with caminho.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                dados = json.loads(caminho.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                dados = {}
+            if not isinstance(dados, dict):
+                dados = {}
+            if ate is None:
+                if familia not in dados:
+                    return
+                del dados[familia]
+                if not dados:
+                    caminho.unlink(missing_ok=True)
+                    return
+            else:
+                dados[familia] = int(ate)
+            tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                              dir=caminho.parent, delete=False)
+            try:
+                with tmp:
+                    tmp.write(json.dumps(dados, ensure_ascii=False) + "\n")
+                os.replace(tmp.name, caminho)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
     except (OSError, ValueError, TypeError):
         pass
 
@@ -1177,21 +1196,7 @@ def prazo_sem_cota(stderr: str) -> int:
 
 def limpar_sem_cota(familia: str) -> None:
     """Remove o prazo de cota da família (arquivo some quando fica vazio)."""
-    try:
-        caminho = arquivo_cota_workers()
-        dados = json.loads(caminho.read_text(encoding="utf-8"))
-        if isinstance(dados, dict) and familia in dados:
-            del dados[familia]
-            if dados:
-                temporario = caminho.parent / (caminho.name + ".tmp")
-                temporario.write_text(
-                    json.dumps(dados, ensure_ascii=False) + "\n",
-                    encoding="utf-8")
-                os.replace(temporario, caminho)
-            else:
-                caminho.unlink(missing_ok=True)
-    except (OSError, ValueError):
-        pass
+    _atualizar_cota(familia, None)
 
 
 def _baixar_prioridade() -> None:
@@ -2039,14 +2044,14 @@ MESMO_MODELO = ("glm", "muse")
 
 
 def autorrevisao(shas: list[str], familias: set[str]) -> bool:
-    """True se GLM ou Muse está prestes a aprovar correção feita por ele mesmo.
+    """True se a família revisora também fez a correção.
 
     Rodapé ausente ('desconhecido') também conta: sem assinatura do
     revisor não há prova de revisão independente.
     """
     for sha in shas:
         familia = familia_worker_de(sha)
-        if familia in MESMO_MODELO and {familia, "desconhecido"} & familias:
+        if familia in REVISAO_ORDEM_PADRAO and {familia, "desconhecido"} & familias:
             return True
     return False
 
@@ -4890,12 +4895,19 @@ def gravar_ancora(base: str, ponta: str, relatorio: str) -> None:
 
 def ler_ancora(base: str, ponta: str) -> str | None:
     """Relatório da reprovação registrada para base→ponta; None se não houver."""
+    registro = _registro_ancora(base, ponta)
+    return registro[1] if registro else None
+
+
+def _registro_ancora(base: str, ponta: str) -> tuple[str | None, str] | None:
     try:
         dados = json.loads(_arquivo_ancora(base, ponta).read_text(encoding="utf-8"))
     except Exception:
         return None
     relatorio = dados.get("relatorio") if isinstance(dados, dict) else None
-    return relatorio if isinstance(relatorio, str) and relatorio.strip() else None
+    if not isinstance(relatorio, str) or not relatorio.strip():
+        return None
+    return dados.get("ponta"), relatorio
 
 
 def _caminho_do_cabecalho(resto: str) -> str | None:
@@ -4916,8 +4928,11 @@ def linhas_alteradas(base: str, ponta: str) -> str | None:
     quando couber). "" se nada mudou; None se o git falhar ou o texto
     passar de MAX_LINHAS_ALTERADAS bytes.
     """
-    p = git(["-c", "core.quotePath=false", "diff", "-U0", "--no-color",
-             "--no-ext-diff", base, ponta])
+    try:
+        p = git(["-c", "core.quotePath=false", "diff", "-U0", "--no-color",
+                 "--no-ext-diff", base, ponta])
+    except subprocess.TimeoutExpired:
+        return None
     if p.returncode != 0:
         return None
     arquivos: dict[str, list[str]] = {}
@@ -4950,7 +4965,7 @@ def linhas_alteradas(base: str, ponta: str) -> str | None:
             arquivos[atual].append(trecho)
         elif not em_cabecalho:
             continue  # linha de conteúdo do hunk: "+++ b/x" ali é texto do arquivo
-        elif linha == "+++ /dev/null":
+        elif linha == "+++ /dev/null" or linha.startswith("deleted file mode "):
             arquivos[atual] = ["arquivo removido"]
             removido = True
         elif linha.startswith(("+++ b/", "rename to ")):
@@ -4990,19 +5005,26 @@ def buscar_ancora(shas: list[str], base: str, topo: str | None = None,
     except Exception:
         return None
     ponta = ponta or shas[-1]
+    equivalente = None
     for sha in reversed(shas):
-        try:
-            relatorio = ler_ancora(base, sha)
-        except Exception:
-            relatorio = None
-        if relatorio is None:
+        registro = _registro_ancora(base, sha)
+        if registro is None:
             continue
-        linhas = linhas_alteradas(sha, ponta)
-        if linhas is None:
-            log(f"âncora {sha7(sha)} ignorada: linhas alteradas grandes demais")
+        registrada, relatorio = registro
+        if registrada == sha:
+            break
+        # Só usar equivalência de árvore se nenhum SHA registrado sobreviveu.
+        if equivalente is None:
+            equivalente = sha, relatorio
+    else:
+        if equivalente is None:
             return None
-        return sha, relatorio, linhas
-    return None
+        sha, relatorio = equivalente
+    linhas = linhas_alteradas(sha, ponta)
+    if linhas is None:
+        log(f"âncora {sha7(sha)} ignorada: linhas alteradas indisponíveis")
+        return None
+    return sha, relatorio, linhas
 
 
 def kw_ancorado(ancora: tuple[str, str, str] | None, shas: list[str],
@@ -5634,7 +5656,7 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
     O revisor vê o diff base..ponta (o que vai para produção), não os patches
     de cada commit. ja_aprovados (commits do push já aprovados antes) entra no
     prompt apenas como contexto, para o revisor saber o que veio antes dos pendentes.
-    Correção feita pelo GLM ou pelo Muse só é aprovada por revisor independente:
+    Correção automática só é aprovada por revisor independente:
     com o mesmo modelo (ou rodapé ausente) o push é barrado sem marcar nada.
     """
     publicar_fase(sha=local_sha)
@@ -5877,8 +5899,8 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                         "antes do check")
                 if veredito_grupo == "APROVADO":
                     if autorrevisao(grupo, familias_grupo):
-                        print("revisor: correção feita pelo GLM/Muse precisa "
-                              "de revisor independente (Codex/Claude); "
+                        print("revisor: correção automática precisa "
+                              "de revisor independente; "
                               "aguarde a cota ou use "
                               "REVISOR_PULAR=1 git push")
                         return 1
@@ -5933,8 +5955,8 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
     reserva.close()
     if veredito == "APROVADO":
         if autorrevisao(novos, familias):
-            print("revisor: correção feita pelo GLM/Muse precisa de revisor "
-                  "independente (Codex/Claude); aguarde a cota ou use "
+            print("revisor: correção automática precisa de revisor "
+                  "independente; aguarde a cota ou use "
                   "REVISOR_PULAR=1 git push")
             return 1
         resumo = primeira_linha(saida)
@@ -6278,8 +6300,8 @@ def revisar_com_trava(sha: str, corrigir: bool = True) -> int:
         if autorrevisao([sha], familias):
             marcar_inconclusivo(sha, "aguardando revisor independente")
             notificar("Revisão inconclusiva",
-                      f"{sha7(sha)}: correção feita pelo GLM/Muse; aguardando revisor "
-                      "independente (Codex/Claude)")
+                      f"{sha7(sha)}: correção automática; aguardando revisor "
+                      "independente")
             return 0
         limpar_inconclusivo(sha)
         marcar_aprovado(sha, primeira_linha(saida),
@@ -6409,8 +6431,7 @@ def familia_do_comando(cmd: list[str]) -> str | None:
     "codex-ask"]) e vale o primeiro item que revelar a família.
     """
     # ignora variáveis (X=1) e opções (-x/--log): o nome delas pode enganar;
-    # zcode/muse em qualquer item vencem (fail-closed: são as famílias com a
-    # autorrevisão barrada)
+    # zcode/muse em qualquer item vencem
     nomes = [os.path.basename(i) for i in cmd if "=" not in i and not i.startswith("-")]
     if any("zcode" in nome for nome in nomes):
         return "glm"
@@ -7027,7 +7048,7 @@ def fluxo_correcao(sha_original: str, relatorio: str, topo: str,
                     guardar_tentativa(sha_original, anterior, topo)
                     notificar("Correção sem revisão independente",
                               f"{sha7(sha_original)}: corrigido e revisado pelo mesmo "
-                              f"modelo (GLM/Muse); correção guardada em {ref}, "
+                              f"modelo; correção guardada em {ref}, "
                               "será revisada por revisor independente na "
                               "próxima revisão/push")
                     return 0
@@ -7103,7 +7124,7 @@ def fluxo_correcao(sha_original: str, relatorio: str, topo: str,
                     return 1
                 notificar("Correção sem revisão independente",
                           f"{sha7(sha_original)}: corrigido e revisado pelo mesmo "
-                          f"modelo (GLM/Muse); correção guardada em {ref}, "
+                          f"modelo; correção guardada em {ref}, "
                           "será revisada por revisor independente na "
                           "próxima revisão/push")
                 return 0
@@ -7164,7 +7185,7 @@ def revisar_lote(lote: list[str], topo: str) -> int:
     """Revisa vários commits pendentes numa só rodada do revisor (lock seguro).
 
     A IA vê o diff final do lote (base..ponta), não cada commit. APROVADO
-    vale para todos de uma vez — salvo autorrevisão GLM, que deixa todos
+    vale para todos de uma vez — salvo autorrevisão, que deixa todos
     aguardando revisor independente. REPROVADO vale para o lote inteiro: a
     correção parte da ponta e tem o lote como base. Revisar commit a commit
     reprovaria intermediários que a própria correção seguinte resolve.
@@ -7237,8 +7258,8 @@ def revisar_lote(lote: list[str], topo: str) -> int:
             for commit in lote:
                 marcar_inconclusivo(commit, "aguardando revisor independente")
             notificar("Revisão inconclusiva",
-                      f"lote até {sha7(sha)}: correção feita pelo GLM; "
-                      "aguardando revisor independente (Codex/Claude)")
+                      f"lote até {sha7(sha)}: correção automática; "
+                      "aguardando revisor independente")
             return 0
         resumo = primeira_linha(saida)
         familia = ",".join(sorted(familias))

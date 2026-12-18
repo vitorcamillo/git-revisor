@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 _spec = importlib.util.spec_from_file_location(
@@ -300,3 +301,21 @@ def test_limpar_sem_cota_preserva_as_outras(tmp_path, monkeypatch) -> None:
     assert mod.sem_cota_ate("claude") == futuro
     mod.limpar_sem_cota("claude")
     assert not mod.arquivo_cota_workers().exists()
+
+
+def test_autorrevisao_quatro_familias(monkeypatch):
+    monkeypatch.setattr(mod, "familia_worker_de", lambda sha: sha)
+    for familia in ("codex", "claude", "muse", "glm"):
+        assert mod.autorrevisao([familia], {familia})
+        assert mod.autorrevisao([familia], {"desconhecido"})
+        assert not mod.autorrevisao([familia], set(mod.REVISAO_ORDEM_PADRAO) - {familia})
+
+
+def test_cotas_paralelas_preservam_outras_familias(tmp_path, monkeypatch):
+    _ambiente(tmp_path, monkeypatch)
+    familias = mod.REVISAO_ORDEM_PADRAO
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(mod.marcar_sem_cota, familias, range(1, 5)))
+        assert list(map(mod.sem_cota_ate, familias)) == [1, 2, 3, 4]
+        list(pool.map(mod.limpar_sem_cota, familias[:-1]))
+    assert [mod.sem_cota_ate(f) for f in familias] == [None, None, None, 4]
