@@ -213,7 +213,8 @@ TRAILER_WORKER = "Revisor-Worker"
 SEM_HERDAR = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY")
 USO = ("uso: git revisor hook pre-commit|post-commit|pre-push <remote> <url> | "
        "revisar <sha> | revisar-adiado <sha> | corrigir <sha> | "
-       "corrigir-push <sha> | retentar-push <sha> | suite-completa <sha> | "
+       "corrigir-push <sha> | retentar-push <sha> | retomar [--todos] | "
+       "suite-completa <sha> | "
        "qa <sha> | qa escapou \"<texto>\" | pendentes | "
        "status [<sha>] | modelos | ligar | desligar | instalar | desinstalar | limpar")
 
@@ -494,6 +495,12 @@ MARCADOR_RETENTATIVA_AGENDADA = "vou tentar de novo sozinho"
 # ref que segura o commit de um push em HEAD destacado até o retentar-push
 # terminar (a cópia de trabalho pode sumir antes)
 PREFIXO_REF_RETENTAR = "refs/revisor/retentar/"
+# retomadas automáticas de uma retentativa órfã (processo morreu sem apagar o
+# pedido) antes de desistir e avisar que o push segue segurado
+RETOMADAS_MAX = 3
+# pedido sem pid com `quando` mais recente que isso pode estar entre a gravação
+# e o Popen: não é órfão ainda
+ORFAO_SEM_PID_S = 300
 # teto de "segurado de novo" seguidos no retentar-push (além do prazo)
 MAX_SEGURADAS_RETENTAR = 10
 # espera por memória na repetição estrita SEM `abortar` (check final do
@@ -4732,6 +4739,10 @@ def hook_post_commit() -> int:
         faxina_se_devida(toplevel())
     except Exception:
         pass
+    try:
+        retomar_retentativas_orfas(toplevel())
+    except Exception:
+        pass
     if not segundo_plano_ativo():
         return 0  # a IA revisa o lote final no push, não commit a commit
     if operacao_em_andamento():
@@ -4927,8 +4938,48 @@ def disparar_correcao_push(novos: list[str], local_sha: str, remote: str,
     return 1
 
 
+def _ler_cmdline(pid: int) -> list[str]:
+    """argv do processo pelo /proc/<pid>/cmdline (vazio se zumbi).
+
+    Propaga FileNotFoundError (morto), PermissionError e demais OSError.
+    """
+    bruto = Path(f"/proc/{pid}/cmdline").read_bytes()
+    return [a.decode("utf-8", "replace") for a in bruto.split(b"\0") if a]
+
+
+def _pid_retentar_vivo(pid: int, sha: str) -> bool:
+    """True se o processo existe e é a retentativa (retentar-push) deste sha.
+
+    Um pid reciclado por outro programa conta como morto. Sem /proc (não
+    Linux), cai para `os.kill(pid, 0)`, que não distingue o programa.
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if not os.path.isdir("/proc"):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except (OverflowError, ValueError):
+            return False
+        except OSError:
+            return True  # PermissionError: processo existe, na dúvida não redispara
+        return True
+    try:
+        argv = _ler_cmdline(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        return True  # na dúvida, não redisparar
+    if "retentar-push" not in argv:
+        return False
+    return any(sha.startswith(a) or a.startswith(sha)
+               for a in argv if a and a != "retentar-push")
+
+
 def disparar_retentar_push(local_sha: str, remote: str, remote_ref: str,
-                           local_ref: str, topo: str) -> bool:
+                           local_ref: str, topo: str, *,
+                           retomadas: int = 0, quando: str | None = None) -> bool:
     """Agenda a retentativa do push segurado; True se disparou ou já há uma.
 
     Grava o pedido em retentar-push/<local_sha>.json e dispara
@@ -4936,6 +4987,8 @@ def disparar_retentar_push(local_sha: str, remote: str, remote_ref: str,
     original, a partir do worktree principal. Se já houver pedido com
     processo vivo, não dispara de novo. `local_ref == local_sha` é push de
     HEAD destacado: o commit fica preso em `PREFIXO_REF_RETENTAR<sha>`.
+    `quando` preserva o instante original do pedido (retomada); `retomadas`
+    conta as retomadas automáticas já feitas.
     """
     principal = pasta_principal(topo)
     if local_ref == local_sha:
@@ -4955,19 +5008,15 @@ def disparar_retentar_push(local_sha: str, remote: str, remote_ref: str,
     dados_exist = _ler_json(caminho)
     if dados_exist:
         pid = dados_exist.get("pid")
-        if isinstance(pid, int) and pid > 0:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                pass
-            except (PermissionError, OSError):
-                return True
-            else:
-                log(f"retentar-push: pedido de {sha7(local_sha)} já vivo "
-                    f"(pid {pid})")
-                return True
+        if _pid_retentar_vivo(pid, local_sha):
+            log(f"retentar-push: pedido de {sha7(local_sha)} já vivo "
+                f"(pid {pid})")
+            return True
     dados = {"remote": remote, "remote_ref": remote_ref,
-             "local_ref": local_ref, "quando": agora_iso()}
+             "local_ref": local_ref,
+             "quando": quando if quando else agora_iso()}
+    if retomadas > 0:
+        dados["retomadas"] = retomadas
     try:
         caminho.write_text(json.dumps(dados, ensure_ascii=False) + "\n",
                            encoding="utf-8")
@@ -5004,6 +5053,155 @@ def disparar_retentar_push(local_sha: str, remote: str, remote_ref: str,
         pass
     log(f"retentar-push disparado para {sha7(local_sha)} (pid {proc.pid})")
     return True
+
+
+def _recente_sem_pid(quando: object) -> bool:
+    """True se o `quando` do pedido sem pid é mais novo que ORFAO_SEM_PID_S."""
+    if not isinstance(quando, str):
+        return False
+    try:
+        instante = datetime.fromisoformat(quando)
+    except ValueError:
+        return False  # ilegível: trata como órfão
+    if instante.tzinfo is None:
+        instante = instante.astimezone()
+    idade = (datetime.now().astimezone() - instante).total_seconds()
+    return idade < ORFAO_SEM_PID_S
+
+
+def _retomar_retentativas_orfas(topo: str) -> int:
+    """Corpo de retomar_retentativas_orfas (sem a guarda de exceções)."""
+    pasta = base_dir() / "retentar-push"
+    if not pasta.is_dir():
+        return 0
+    fd = os.open(pasta / ".retomada.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0  # outra retomada em curso
+        retomados = 0
+        for arq in sorted(pasta.glob("*.json")):
+            try:
+                sha = arq.stem
+                if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                    continue
+                dados = _ler_json(arq)
+                if not dados:
+                    continue
+                remote = dados.get("remote")
+                remote_ref = dados.get("remote_ref")
+                local_ref = dados.get("local_ref")
+                if not all(isinstance(v, str)
+                           for v in (remote, remote_ref, local_ref)):
+                    continue  # o retentar-push trata
+                pid = dados.get("pid")
+                if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                    if _pid_retentar_vivo(pid, sha):
+                        continue
+                elif _recente_sem_pid(dados.get("quando")):
+                    continue
+                try:
+                    n = int(dados.get("retomadas") or 0)
+                except (TypeError, ValueError):
+                    n = 0
+                if n >= RETOMADAS_MAX:
+                    notificar("Push segue segurado",
+                              f"{sha7(sha)}: retentativa morreu {n} vezes; "
+                              "rode git push de novo quando puder")
+                    log(f"retentar-push {sha7(sha)}: desistiu após {n} "
+                        "retomadas; push segue segurado")
+                    # a ref PREFIXO_REF_RETENTAR<sha> continua segurando o commit
+                    arq.unlink(missing_ok=True)
+                    continue
+                quando = dados.get("quando")
+                if disparar_retentar_push(
+                        sha, remote, remote_ref, local_ref, topo,
+                        retomadas=n + 1,
+                        quando=quando if isinstance(quando, str) else None):
+                    log(f"retentar-push {sha7(sha)}: retomado após processo "
+                        f"morto ({n + 1}/{RETOMADAS_MAX})")
+                    retomados += 1
+            except Exception as exc:
+                try:
+                    log(f"retomar: pedido {arq.name} ignorado: {exc}")
+                except Exception:
+                    pass
+        return retomados
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def retomar_retentativas_orfas(topo: str) -> int:
+    """Redispara as retentativas de push cujo processo morreu; devolve quantas.
+
+    Pedidos com processo vivo (o próprio retentar-push) não são tocados. Nunca
+    levanta exceção: falhas vão para o log.
+    """
+    try:
+        return _retomar_retentativas_orfas(topo)
+    except Exception as exc:
+        try:
+            log(f"retomar: falhou: {exc}")
+        except Exception:
+            pass
+        return 0
+
+
+def _retomar_todos() -> int:
+    """Roda `retomar` em cada repositório conhecido pelo cache (um por repo)."""
+    cache_base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    cache = cache_base / "git-revisor"
+    if not cache.is_dir():
+        return 0
+    vistos: set[str] = set()
+    for pasta in sorted(cache.iterdir()):
+        try:
+            origem = (pasta / "origem").read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if not origem or not os.path.isdir(origem):
+            continue
+        try:
+            p = subprocess.run(
+                ["git", "rev-parse", "--git-common-dir"], cwd=origem,
+                timeout=30, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True)
+            if p.returncode != 0 or not p.stdout.strip():
+                continue
+            comum = str(Path(origem, p.stdout.strip()).resolve())
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if comum in vistos:
+            continue
+        vistos.add(comum)
+        try:
+            p = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "retomar"],
+                cwd=origem, timeout=120, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True)
+            saida = p.stdout.strip() or p.stderr.strip() or f"código {p.returncode}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"retomar --todos: {origem}: {exc}")
+            saida = f"falhou: {exc}"
+        print(f"{origem}: {saida}")
+    return 0
+
+
+def cmd_retomar(args: list[str]) -> int:
+    """Subcomando retomar: redispara retentativas de push órfãs (--todos: em todos os repos)."""
+    if not args:
+        n = retomar_retentativas_orfas(toplevel())
+        print(f"retomar: {n} retentativa(s) retomada(s)")
+        return 0
+    if args == ["--todos"]:
+        return _retomar_todos()
+    print(USO, file=sys.stderr)
+    return 2
 
 
 def caminho_correcao_push(novos: list[str], local_sha: str, relatorio: str,
@@ -7074,6 +7272,10 @@ def cmd_status(sha_curto: str | None) -> int:
             return 1
         print(relatorio)
         return 0
+    try:
+        retomar_retentativas_orfas(toplevel())
+    except Exception:
+        pass
     for linha in linhas_status(15):
         print(linha)
     retentar = _linhas_retentar_pedidos()
@@ -10906,6 +11108,8 @@ def despachar(sub: str, args: list[str]) -> int:
         return cmd_corrigir_push(args[0])
     if sub == "retentar-push" and len(args) == 1:
         return cmd_retentar_push(args[0])
+    if sub == "retomar":
+        return cmd_retomar(args)
     if sub == "suite-completa" and len(args) == 1:
         return cmd_suite_completa(args[0])
     if sub == "qa" and args and args[0] == "escapou":
