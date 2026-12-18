@@ -37,7 +37,7 @@ Requirements:
 
 - Linux with Python 3.10 or newer and Git.
 - Bash, `readlink`, and `flock` available on the `PATH`.
-- External AI wrappers installed and configured on the `PATH`: `codex-ask` as reviewer and, in fallback order, `zcode-worker`, `muse-ask`, `codex-ask`, and `claude-ask` as workers. Wrappers available at [worker-ask-router](https://github.com/vitorcamillo/worker-ask-router).
+- External AI wrappers installed and configured on the `PATH`: `codex-ask`, `claude-ask`, `muse-ask`, and `zcode-worker` as reviewers, in the order of the `~/.config/git-revisor/ordem.json` list (the same one used by the panel and by fixes), and, in fallback order, `zcode-worker`, `muse-ask`, `codex-ask`, and `claude-ask` as workers. Wrappers available at [worker-ask-router](https://github.com/vitorcamillo/worker-ask-router).
 
 Clone and prepare the environment:
 
@@ -106,7 +106,7 @@ The external AI commands can be overridden with `REVISOR_CMD_*` environment vari
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `REVISOR_CMD_REVISAR` | `codex-ask` | Reviewer that analyzes the diff. |
+| `REVISOR_CMD_REVISAR` | — (follows the list) | Without it, the review walks the families in the `correcao` order of `~/.config/git-revisor/ordem.json`, with the model and effort from `modelos` (no file: codex → claude → muse → glm). A family out of quota or without its wrapper on the `PATH` is skipped; quota (75) or timeout (124) moves to the next one; any other error stops. With it, only that command is used (`<cmd> --mode review`). `git revisor modelos` shows what applies. |
 | `REVISOR_CMD_WORKER` | `zcode-worker --model GLM-5.4 --effort max --timeout 1500` | First worker in the fix chain. |
 | `REVISOR_CMD_WORKER_MUSE` | `muse-ask --model muse-wonder-1.0 --effort max --timeout 1500` | Next worker in the fix chain. |
 | `REVISOR_CMD_GITLEAKS` | `gitleaks` | Secret detector; without it on the `PATH`, pre-push proceeds. |

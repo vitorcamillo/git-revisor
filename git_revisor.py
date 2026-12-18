@@ -1165,6 +1165,35 @@ def sem_cota_ate(familia: str) -> int | None:
     return None
 
 
+def prazo_sem_cota(stderr: str) -> int:
+    """Epoch até quando a família fica sem cota: o reset informado pelo
+    wrapper (se futuro e até COTA_ESPERA_MAX_S) ou agora + COTA_ESPERA_PADRAO_S."""
+    agora = time.time()
+    reset = reset_de_cota(stderr)
+    if reset is not None and agora < reset <= agora + COTA_ESPERA_MAX_S:
+        return reset
+    return int(agora) + COTA_ESPERA_PADRAO_S
+
+
+def limpar_sem_cota(familia: str) -> None:
+    """Remove o prazo de cota da família (arquivo some quando fica vazio)."""
+    try:
+        caminho = arquivo_cota_workers()
+        dados = json.loads(caminho.read_text(encoding="utf-8"))
+        if isinstance(dados, dict) and familia in dados:
+            del dados[familia]
+            if dados:
+                temporario = caminho.parent / (caminho.name + ".tmp")
+                temporario.write_text(
+                    json.dumps(dados, ensure_ascii=False) + "\n",
+                    encoding="utf-8")
+                os.replace(temporario, caminho)
+            else:
+                caminho.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
 def _baixar_prioridade() -> None:
     """Faz o build morrer primeiro em falta de RAM, preservando os apps."""
     try:
@@ -2022,12 +2051,52 @@ def autorrevisao(shas: list[str], familias: set[str]) -> bool:
     return False
 
 
-def revisar_com_ia(prompt: str, cwd: str) -> tuple[str, str]:
-    """Chama o revisor e devolve (veredito normalizado, saída completa)."""
-    cmd = comando("REVISOR_CMD_REVISAR", "codex-ask")
-    publicar_fase("revisando")
-    codigo, saida = chamar_comando(cmd, cwd, ["--mode", "review", prompt],
-                                   tempo_limite("REVISOR_TEMPO_REVISOR", TEMPO_REVISOR))
+# Ordem da revisão sem ordem.json válido: a cadeia histórica do codex-ask.
+REVISAO_ORDEM_PADRAO = ("codex", "claude", "muse", "glm")
+# Teto do degrau Muse/GLM na revisão (o mesmo do codex-ask); o prazo
+# total da revisão (TEMPO_REVISOR) continua valendo por cima.
+TEMPO_DEGRAU_REVISAO = 1080
+
+
+def familias_revisao() -> tuple[str, ...]:
+    """Famílias da revisão por IA na ordem da lista do painel (ordem.json)."""
+    return _ordem_do_arquivo(REVISAO_ORDEM_PADRAO) or REVISAO_ORDEM_PADRAO
+
+
+def degrau_revisao(familia: str) -> tuple[list[str], list[str], dict[str, str]]:
+    """(comando, argumentos antes do prompt, ambiente extra) do revisor da família.
+
+    Modelo e esforço vêm da lista do painel (`modelos_correcao`). No codex,
+    a cadeia interna do codex-ask fica desligada (cadeia Claude vazia, Muse
+    e GLM desligados): quem escolhe o próximo degrau é a lista, não o padrão
+    fixo do wrapper. Todos rodam só leitura (review/plan).
+    """
+    modelo, esforco = modelos_correcao()[familia]
+    if familia == "codex":
+        env = {"REVIEW_FALLBACK_CHAIN": " ", "REVIEW_MUSE_DISABLE": "1",
+               "REVIEW_GLM_DISABLE": "1"}
+        if modelo is not None:
+            env["REVIEW_SOL_MODEL"] = modelo
+        if esforco is not None:
+            env["REVIEW_EFFORT"] = esforco
+        return ["codex-ask"], ["--mode", "review"], env
+    if familia == "claude":
+        return (["claude-ask", "--model", str(modelo), "--effort", str(esforco)],
+                ["--mode", "plan"], {})
+    if familia == "muse":
+        return (["muse-ask", "--model", str(modelo), "--effort", str(esforco),
+                 "--timeout", str(TEMPO_DEGRAU_REVISAO)],
+                ["--mode", "plan"], {})
+    if familia == "glm":
+        return (["zcode-worker", "--model", str(modelo), "--effort", str(esforco),
+                 "--queue-timeout", "300",
+                 "--timeout", str(TEMPO_DEGRAU_REVISAO)],
+                ["--mode", "plan", "--"], {})
+    raise KeyError(familia)
+
+
+def _veredito_da_saida(cmd: list[str], codigo: int, saida: str) -> tuple[str, str]:
+    """Normaliza (código, saída) do revisor em (veredito, saída)."""
     if codigo == 75:
         log("revisor sem cota (exit 75)")
         return "SEM_COTA", saida
@@ -2043,6 +2112,57 @@ def revisar_com_ia(prompt: str, cwd: str) -> tuple[str, str]:
     if aceite_valor:
         log(f"aceite: {aceite_valor}")
     return veredito, saida
+
+
+def revisar_com_ia(prompt: str, cwd: str) -> tuple[str, str]:
+    """Chama o revisor e devolve (veredito normalizado, saída completa).
+
+    Com REVISOR_CMD_REVISAR, um comando só (como antes). Sem ele, percorre
+    as famílias na ordem da lista do painel (`familias_revisao`), cada uma
+    com o modelo e o esforço escolhidos lá: família sem cota registrada ou
+    com wrapper fora do PATH é pulada; exit 75 (marca a cota) ou 124 passa
+    para a próxima; outro código para (ERRO, sem queimar a próxima); lista
+    esgotada = SEM_COTA. TEMPO_REVISOR vale para a lista inteira.
+    """
+    publicar_fase("revisando")
+    limite = tempo_limite("REVISOR_TEMPO_REVISOR", TEMPO_REVISOR)
+    if os.environ.get("REVISOR_CMD_REVISAR"):
+        cmd = comando("REVISOR_CMD_REVISAR", "codex-ask")
+        codigo, saida = chamar_comando(cmd, cwd, ["--mode", "review", prompt],
+                                       limite)
+        return _veredito_da_saida(cmd, codigo, saida)
+    fim = time.monotonic() + limite
+    for familia in familias_revisao():
+        ate = sem_cota_ate(familia)
+        if ate is not None and ate > time.time():
+            log(f"revisor {familia} pulado: sem cota")
+            continue
+        cmd, antes, env = degrau_revisao(familia)
+        if shutil.which(cmd[0]) is None:
+            log(f"revisor {familia} pulado: {cmd[0]} fora do PATH")
+            continue
+        restante = int(fim - time.monotonic())
+        if restante <= 0:
+            log("revisor: prazo da revisão esgotado na lista")
+            return "ERRO", ""
+        erros: list[str] = []
+        codigo, saida = chamar_comando(cmd, cwd, [*antes, prompt], restante,
+                                       stderr_out=erros, env_extra=env)
+        if codigo in (75, 124):
+            if codigo == 75:
+                marcar_sem_cota(familia, prazo_sem_cota("".join(erros)))
+            log(f"revisor {familia} indisponível (exit {codigo}); "
+                "próximo da lista")
+            continue
+        if codigo == 0 and not saida.strip():
+            # como no codex-ask: rc0 sem saída não é entrega; para, sem descer
+            log(f"revisor {familia} sem resposta (exit 0, saída vazia)")
+            return "ERRO", saida
+        if codigo == 0:
+            limpar_sem_cota(familia)
+        return _veredito_da_saida(cmd, codigo, saida)
+    log("revisor sem cota (exit 75): lista de revisão esgotada")
+    return "SEM_COTA", ""
 
 
 def primeira_linha(texto: str) -> str:
@@ -6175,20 +6295,25 @@ def arquivo_ordem_correcao() -> Path:
     return config / "git-revisor" / "ordem.json"
 
 
-def ordem_correcao(padrao: tuple[str, ...]) -> tuple[str, ...]:
-    """Ordem das famílias da correção: a do arquivo se for permutação exata de
-    `padrao`; senão (ausente, inválido, faltando ou sobrando família) `padrao`."""
+def _ordem_do_arquivo(padrao: tuple[str, ...]) -> tuple[str, ...] | None:
+    """Ordem do ordem.json se for permutação exata de `padrao`; None se ausente ou inválida."""
     try:
         dados = json.loads(arquivo_ordem_correcao().read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return padrao
+        return None
     ordem = dados.get("correcao") if isinstance(dados, dict) else None
     if (isinstance(ordem, list) and all(isinstance(f, str) for f in ordem)
             and len(ordem) == len(padrao) and sorted(ordem) == sorted(padrao)):
         return tuple(ordem)
     if ordem is not None:
         log("ordem.json da correção inválido; usando a ordem padrão")
-    return padrao
+    return None
+
+
+def ordem_correcao(padrao: tuple[str, ...]) -> tuple[str, ...]:
+    """Ordem das famílias da correção: a do arquivo se for permutação exata de
+    `padrao`; senão (ausente, inválido, faltando ou sobrando família) `padrao`."""
+    return _ordem_do_arquivo(padrao) or padrao
 
 
 def _ler_modelos_correcao() -> tuple[dict[str, tuple[str | None, str | None]], set[str]]:
@@ -6260,8 +6385,15 @@ def cmd_modelos() -> int:
             "padrao": {"modelo": padrao_modelo, "esforco": padrao_esforco},
             "escolhido": familia in escolhidos,
         }
-    revisao = comando("REVISOR_CMD_REVISAR", "codex-ask")[0]
-    print(json.dumps({"schema": 1, "revisao": revisao, "correcao": correcao},
+    if os.environ.get("REVISOR_CMD_REVISAR"):
+        revisao = comando("REVISOR_CMD_REVISAR", "codex-ask")[0]
+    elif _ordem_do_arquivo(REVISAO_ORDEM_PADRAO) is not None:
+        revisao = "segue a lista"
+    else:
+        revisao = "codex-ask"
+    print(json.dumps({"schema": 1, "revisao": revisao,
+                      "revisao_ordem": list(familias_revisao()),
+                      "correcao": correcao},
                      ensure_ascii=False))
     return 0
 
@@ -6303,30 +6435,9 @@ def _rodar_cadeia(tarefa: str, cwd: str) -> str | None:
                                        stderr_out=erros)
         log(f"worker {cmd[0]} ({modo}) exit {codigo}: {saida.strip()[:200] or '(sem saída)'}")
         if codigo == 75:
-            agora = time.time()
-            reset = reset_de_cota("".join(erros))
-            if (reset is not None and reset > agora
-                    and reset <= agora + COTA_ESPERA_MAX_S):
-                prazo = reset
-            else:
-                prazo = int(agora) + COTA_ESPERA_PADRAO_S
-            marcar_sem_cota(familias[i], prazo)
+            marcar_sem_cota(familias[i], prazo_sem_cota("".join(erros)))
         elif codigo == 0:
-            try:
-                caminho = arquivo_cota_workers()
-                dados = json.loads(caminho.read_text(encoding="utf-8"))
-                if isinstance(dados, dict) and familias[i] in dados:
-                    del dados[familias[i]]
-                    if dados:
-                        temporario = caminho.parent / (caminho.name + ".tmp")
-                        temporario.write_text(
-                            json.dumps(dados, ensure_ascii=False) + "\n",
-                            encoding="utf-8")
-                        os.replace(temporario, caminho)
-                    else:
-                        caminho.unlink(missing_ok=True)
-            except (OSError, ValueError):
-                pass
+            limpar_sem_cota(familias[i])
             return familia_do_comando(cmd) or familia
     return None
 

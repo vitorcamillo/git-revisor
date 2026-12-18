@@ -37,7 +37,7 @@ Requisitos:
 
 - Linux com Python 3.10 ou mais recente e Git.
 - Bash, `readlink` e `flock` disponíveis no `PATH`.
-- Wrappers externos de IA instalados e configurados no `PATH`: `codex-ask` como revisor e, em sequência de fallback, `zcode-worker`, `muse-ask`, `codex-ask` e `claude-ask` como workers. Wrappers disponíveis em [worker-ask-router](https://github.com/vitorcamillo/worker-ask-router).
+- Wrappers externos de IA instalados e configurados no `PATH`: `codex-ask`, `claude-ask`, `muse-ask` e `zcode-worker` como revisores, na ordem da lista `~/.config/git-revisor/ordem.json` (a mesma do painel e da correção), e, em sequência de fallback, `zcode-worker`, `muse-ask`, `codex-ask` e `claude-ask` como workers. Wrappers disponíveis em [worker-ask-router](https://github.com/vitorcamillo/worker-ask-router).
 
 Clone e prepare o ambiente:
 
@@ -106,7 +106,7 @@ Os comandos externos de IA podem ser substituídos por variáveis de ambiente `R
 
 | Variável | Padrão | Efeito |
 | --- | --- | --- |
-| `REVISOR_CMD_REVISAR` | `codex-ask` | Revisor que analisa o diff. |
+| `REVISOR_CMD_REVISAR` | — (segue a lista) | Sem a variável, a revisão percorre as famílias na ordem de `correcao` em `~/.config/git-revisor/ordem.json`, com o modelo e o esforço de `modelos` (sem o arquivo: codex → claude → muse → glm). Família sem cota ou sem wrapper no `PATH` é pulada; cota (75) ou timeout (124) passa para a próxima; outro erro para. Com a variável, usa só esse comando (`<cmd> --mode review`). `git revisor modelos` mostra o que vale. |
 | `REVISOR_CMD_WORKER` | `zcode-worker --model GLM-5.4 --effort max --timeout 1500` | Primeiro worker da cadeia de correção. |
 | `REVISOR_CMD_WORKER_MUSE` | `muse-ask --model muse-wonder-1.0 --effort max --timeout 1500` | Worker seguinte na cadeia de correção. |
 | `REVISOR_CMD_GITLEAKS` | `gitleaks` | Detector de segredos; sem ele no `PATH`, o pre-push segue. |
