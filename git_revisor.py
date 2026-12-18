@@ -717,6 +717,151 @@ def lock_checks_ocupado() -> bool:
     return True
 
 
+# ------------------------------------------------------- estado dos processos
+
+_ESTADO_ATIVO: dict | None = None
+_ESTADO_LOCK = threading.Lock()
+
+
+def pasta_ativos() -> Path:
+    """Pasta global dos estados publicados pelos processos ativos."""
+    estado = Path(os.environ.get("XDG_STATE_HOME") or
+                  Path.home() / ".local/state")
+    return estado / "git-revisor" / "ativos"
+
+
+def publicar_fase(fase: str | None = None, **extra: Any) -> None:
+    """Atualiza e grava o estado do processo ativo; nunca levanta exceção."""
+    try:
+        with _ESTADO_LOCK:
+            estado = _ESTADO_ATIVO
+            if estado is None:
+                return
+            if fase is not None:
+                estado["fase"] = fase
+            estado.update(extra)
+            detalhe = estado.get("detalhe")
+            if isinstance(detalhe, str):
+                estado["detalhe"] = detalhe[:80]
+            estado["atualizado"] = time.time()
+            pasta = pasta_ativos()
+            if pasta.is_symlink() or pasta.parent.is_symlink():
+                return
+            pasta.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                os.chmod(pasta, 0o700)
+            except OSError:
+                pass
+            destino = pasta / f"{estado['pid']}.json"
+            fd, temporario = tempfile.mkstemp(dir=str(pasta), prefix=".tmp-")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as arq:
+                    arq.write(json.dumps(estado, ensure_ascii=False) + "\n")
+                os.chmod(temporario, 0o600)
+                os.replace(temporario, destino)
+            except BaseException:
+                try:
+                    os.unlink(temporario)
+                except OSError:
+                    pass
+                raise  # Exception morre no except de fora; interrupção segue
+    except Exception:
+        pass
+
+
+def _limpar_ativos() -> None:
+    """Apaga até 200 estados *.json de pids que não existem mais."""
+    try:
+        pasta = pasta_ativos()
+        if pasta.is_symlink() or pasta.parent.is_symlink() or not pasta.is_dir():
+            return
+        vistos = 0
+        for arq in sorted(pasta.glob("*.json")):
+            if vistos >= 200:
+                break
+            nome = arq.name[:-len(".json")]
+            if not nome.isdigit():
+                continue
+            vistos += 1
+            try:
+                os.kill(int(nome), 0)
+            except ProcessLookupError:
+                try:
+                    arq.unlink()
+                except OSError:
+                    pass
+            except PermissionError:
+                pass
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def iniciar_estado(acao: str, sha: str | None = None) -> None:
+    """Inicia a publicação do estado do processo; nunca levanta exceção."""
+    global _ESTADO_ATIVO
+    try:
+        repo = None
+        git_dir_comum = None
+        try:
+            repo = toplevel()
+        except Exception:
+            pass
+        try:
+            git_dir_comum = git_comum()
+        except Exception:
+            pass
+        agora = time.time()
+        estado = {
+            "schema": 1,
+            "pid": os.getpid(),
+            "acao": acao,
+            "repo": repo,
+            "git_dir": git_dir_comum,
+            "sha": sha,
+            "inicio": agora,
+            "atualizado": agora,
+            "fase": "iniciando",
+            "detalhe": None,
+            "parte": None,
+            "partes": None,
+            "modelo": None,
+        }
+        with _ESTADO_LOCK:
+            _ESTADO_ATIVO = estado
+        _limpar_ativos()
+        publicar_fase()
+    except Exception:
+        pass
+
+
+def encerrar_estado() -> None:
+    """Remove o estado do processo atual e zera o estado; nunca levanta."""
+    global _ESTADO_ATIVO
+    try:
+        with _ESTADO_LOCK:
+            estado = _ESTADO_ATIVO
+            if estado is None:
+                return
+            if estado.get("pid") == os.getpid():
+                try:
+                    (pasta_ativos() / f"{os.getpid()}.json").unlink(
+                        missing_ok=True)
+                except Exception:
+                    pass
+            _ESTADO_ATIVO = None
+    except Exception:
+        pass
+
+
+def fase_atual() -> str | None:
+    """Fase publicada do processo atual, ou None se não houver estado."""
+    with _ESTADO_LOCK:
+        estado = _ESTADO_ATIVO
+        return estado.get("fase") if isinstance(estado, dict) else None
+
+
 # ------------------------------------------------------------------- lock
 
 @contextmanager
@@ -730,6 +875,11 @@ def trava(timeout_s: float | None = None,
     caminho = arquivo if arquivo is not None else base_dir() / "lock"
     caminho.parent.mkdir(parents=True, exist_ok=True)
     arq = caminho.open("w")
+    publicar_fila = arquivo is None and timeout_s != 0
+    anterior: str | None = None
+    if publicar_fila:
+        anterior = fase_atual()
+        publicar_fase("fila")
     ok = False
     try:
         if timeout_s is None:
@@ -751,6 +901,8 @@ def trava(timeout_s: float | None = None,
                     time.sleep(0.2)
                 except OSError:
                     break
+        if publicar_fila and ok:
+            publicar_fase(anterior or "iniciando")
         yield ok
     finally:
         if ok:
@@ -827,6 +979,8 @@ def trava_vaga_checks(timeout_s: float | None, *,
     abertos: list = []
     ok = False
     dono = None
+    anterior = fase_atual()
+    publicar_fase("fila", detalhe="checks")
     try:
         for caminho in vagas:
             caminho.parent.mkdir(parents=True, exist_ok=True)
@@ -863,6 +1017,8 @@ def trava_vaga_checks(timeout_s: float | None, *,
             if fim is not None and time.monotonic() >= fim:
                 break
             time.sleep(0.2)
+        if ok:
+            publicar_fase(anterior or "iniciando", detalhe=None)
         yield ok
     finally:
         if dono is not None:
@@ -1826,6 +1982,7 @@ def autorrevisao(shas: list[str], familias: set[str]) -> bool:
 def revisar_com_ia(prompt: str, cwd: str) -> tuple[str, str]:
     """Chama o revisor e devolve (veredito normalizado, saída completa)."""
     cmd = comando("REVISOR_CMD_REVISAR", "codex-ask")
+    publicar_fase("revisando")
     codigo, saida = chamar_comando(cmd, cwd, ["--mode", "review", prompt],
                                    tempo_limite("REVISOR_TEMPO_REVISOR", TEMPO_REVISOR))
     if codigo == 75:
@@ -3116,6 +3273,7 @@ def _executar_checks(
             return _rodar_polling()
 
         inicio = time.monotonic()
+        publicar_fase("checks", detalhe=comando_str)
         try:
             proc = _rodar()
         except FileNotFoundError as exc:
@@ -4266,6 +4424,10 @@ def revisar_por_partes(texto: str, repo: str, commits: str,
             if familia is not None:
                 familia_cache[i] = familia
     n_cache = len(familia_cache)
+    if total > 1:
+        publicar_fase("revisando", parte=n_cache, partes=total)
+    else:
+        publicar_fase("revisando", parte=None, partes=None)
     for i in sorted(familia_cache):
         log(f"parte {i + 1}/{total} em cache ({chaves[i][:12]})")
     if n_cache == total:
@@ -4298,6 +4460,7 @@ def revisar_por_partes(texto: str, repo: str, commits: str,
     mensagem = f"aprovado em {total} parte(s)"
     if n_cache:
         mensagem += f" ({n_cache} do cache)"
+    concluidas = n_cache
 
     if total > 1 and paralelo > 1:
         futuros: dict[int, concurrent.futures.Future] = {}
@@ -4309,6 +4472,9 @@ def revisar_por_partes(texto: str, repo: str, commits: str,
                        for i in pendentes}
             for pos, i in enumerate(pendentes):
                 resultados[i] = futuros[i].result()
+                concluidas += 1
+                if total > 1:
+                    publicar_fase("revisando", parte=concluidas, partes=total)
                 if resultados[i][0] not in ("APROVADO", "REPROVADO"):
                     primeiro_inconclusivo = i
                     for j in pendentes[pos + 1:]:
@@ -4321,6 +4487,11 @@ def revisar_por_partes(texto: str, repo: str, commits: str,
                     except Exception:
                         # Uma parte posterior não altera falha já encontrada.
                         pass
+                    else:
+                        concluidas += 1
+                        if total > 1:
+                            publicar_fase("revisando", parte=concluidas,
+                                          partes=total)
         familias = set(familia_cache.values())
         familias |= {
             familia_revisor(resultado[1])
@@ -4344,6 +4515,9 @@ def revisar_por_partes(texto: str, repo: str, commits: str,
     familias = set(familia_cache.values())
     for i in pendentes:
         veredito, saida = revisar_com_ia(prompts[i], repo)
+        concluidas += 1
+        if total > 1:
+            publicar_fase("revisando", parte=concluidas, partes=total)
         familia = familia_revisor(saida)
         familias.add(familia)
         if veredito == "APROVADO":
@@ -4906,6 +5080,7 @@ def revisar_intervalo(novos: list[str], local_sha: str, topo: str,
     Correção feita pelo GLM ou pelo Muse só é aprovada por revisor independente:
     com o mesmo modelo (ou rodapé ausente) o push é barrado sem marcar nada.
     """
+    publicar_fase(sha=local_sha)
     with ExitStack() as reserva:
         return _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                                   remote, remote_ref, local_ref, remote_sha, restantes)
@@ -5422,6 +5597,7 @@ def autopush(sha: str, topo: str) -> None:
         log(f"autopush de {sha7(sha)} ignorado: branch sem upstream")
         return
     # o pre-push filho não pode repegar o lock que este processo já segura (deadlock)
+    publicar_fase("push")
     try:
         p = git(["push"], cwd=topo,
                 timeout=tempo_limite("REVISOR_TEMPO_PUSH_INTERNO",
@@ -5703,6 +5879,7 @@ def rodar_worker(tarefa: str, cwd: str) -> str | None:
         return rastreados, novos
 
     vigiados = {repo: _foto(repo) for repo in _repos_vigiados(cwd)}
+    publicar_fase("corrigindo")
     try:
         return _rodar_cadeia(tarefa + f"\n\nEdite só arquivos dentro de {cwd}; nada fora dele, nem por links.", cwd)
     finally:
@@ -5862,6 +6039,7 @@ def _rodar_cadeia(tarefa: str, cwd: str) -> str | None:
             log(f"worker {cmd[0]} pulado: sem cota até {hora}")
             continue
         erros: list[str] = []
+        publicar_fase(modelo=familia)
         codigo, saida = chamar_comando(cmd, cwd, ["--mode", modo, tarefa],
                                        tempo_limite("REVISOR_TEMPO_WORKER",
                                                     TEMPO_WORKER),
@@ -7037,6 +7215,7 @@ def cmd_corrigir_push(sha_curto: str) -> int:
                     ["merge-base", "--is-ancestor", sha, depois],
                     cwd=topo).returncode == 0:
                 # O pre-push interno revisa o que faltar.
+                publicar_fase("push")
                 try:
                     p = git(["push", str(remote), f"{local_ref}:{remote_ref}"],
                             cwd=topo,
@@ -7410,6 +7589,7 @@ def cmd_retentar_push(sha_curto: str) -> int:
                 # do hook mistura a dos checks, que pode conter o marcador
                 canal = base_dir() / f"resultado-push-{os.getpid()}"
                 _apagar_aviso(canal)
+                publicar_fase("push")
                 try:
                     p = git(["push", remote, f"{sha}:{remote_ref}"],
                             cwd=topo, timeout=3 * 3600,
@@ -10769,8 +10949,29 @@ def main(argv: list[str]) -> int:
             signal.signal(sig, _sair_143)
         except (OSError, ValueError, RuntimeError):
             pass
+    sub = argv[0]
+    args = argv[1:]
+    acao_estado: str | None = None
+    if sub in ("revisar", "revisar-adiado", "corrigir", "corrigir-push",
+               "retentar-push", "suite-completa"):
+        acao_estado = sub
+    elif sub == "qa" and len(args) == 1 and args[0] != "escapou":
+        acao_estado = "qa"
+    elif (sub == "hook" and args
+          and args[0] in ("pre-push", "pre-commit", "post-commit")):
+        acao_estado = args[0]
     try:
-        return despachar(argv[0], argv[1:])
+        if acao_estado is not None:
+            sha_estado = next(
+                (a for a in args
+                 if len(a) == 40
+                 and all(c in "0123456789abcdefABCDEF" for c in a)),
+                None)
+            iniciar_estado(acao_estado, sha_estado)
+        try:
+            return despachar(sub, args)
+        finally:
+            encerrar_estado()
     except Exception as exc:  # borda de CLI: traceback vai só para o log
         try:
             log(f"ERRO em {argv[0]}: {traceback.format_exc()}")
