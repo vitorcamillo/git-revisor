@@ -193,6 +193,34 @@ def test_cmd_corrigir_push_estouro_de_tempo(
     assert not pedido.exists()
 
 
+@pytest.mark.parametrize("valor, esperado", [
+    (None, 5400.0), ("30", 1800.0), ("0", 5400.0), ("-5", 5400.0),
+    ("abc", 5400.0), ("inf", 5400.0)])
+def test_corrigir_espera_lock_s(repo: Path, valor: str | None,
+                                esperado: float) -> None:
+    """Padrão de 90 min; configurável; inválido ou <= 0 volta ao padrão."""
+    if valor is not None:
+        _git(repo, "config", "revisor.corrigirEsperaLockMin", valor)
+    assert mod.corrigir_espera_lock_s() == esperado
+    assert mod.TEMPO_ESPERA_PUSH == 20 * 60  # primeiro plano inalterado
+
+
+def test_cmd_corrigir_push_lock_ocupado_notifica(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lock preso além da espera: notifica, apaga o pedido e não corrige."""
+    sha = _commit(repo, {"a.txt": "1\n"}, "feat: a")
+    pedido = _escrever_pedido(repo, sha)
+    _git(repo, "config", "revisor.corrigirEsperaLockMin", "0.005")
+    avisos: list[tuple[str, str]] = []
+    monkeypatch.setattr(mod, "notificar", lambda *a: avisos.append(a))
+    monkeypatch.setattr(mod, "fluxo_correcao", None)  # chamar estouraria
+    with mod.trava(0) as segurei:  # outro corretor segurando o repositório
+        assert segurei and mod.cmd_corrigir_push(sha) == 1
+    assert len(avisos) == 1 and avisos[0][0] == "Correção não rodou"
+    assert sha[:7] in avisos[0][1] and "de novo" in avisos[0][1]
+    assert not pedido.exists()
+
+
 def test_pushes_internos_env_e_tempo(
         repo: Path, monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path) -> None:

@@ -671,6 +671,22 @@ def retentar_espera_lock_s() -> float:
     return valor * 60.0
 
 
+def corrigir_espera_lock_s() -> float:
+    """Segundos que o corretor em fundo espera o lock do repositório.
+
+    `revisor.corrigirEsperaLockMin`, em minutos (padrão 90); valor inválido
+    ou <= 0 vale 90 min. Maior que `TEMPO_ESPERA_PUSH` de propósito: quem
+    segura o lock pode estar na fila de checks por `TEMPO_ESPERA_CHECK`.
+    """
+    try:
+        valor = float(cfg("corrigirEsperaLockMin", "90"))
+    except ValueError:
+        valor = 90.0
+    if not math.isfinite(valor * 60.0) or valor <= 0:
+        valor = 90.0
+    return valor * 60.0
+
+
 def esperar_memoria(limite_s: int = 600,
                     abortar: Callable[[], bool] | None = None) -> bool:
     """Espera MemAvailable chegar a `revisor.memMinimaMb`; True se atingiu.
@@ -7412,9 +7428,15 @@ def cmd_corrigir_push(sha_curto: str) -> int:
     local_ref = dados.get("local_ref")
     topo = toplevel()
     try:
-        with trava(TEMPO_ESPERA_PUSH) as consegui:
+        espera = corrigir_espera_lock_s()
+        with trava(espera) as consegui:
             if not consegui:
-                log(f"corrigir-push {sha7(sha)}: não consegui o lock")
+                log(f"corrigir-push {sha7(sha)}: não consegui o lock "
+                    f"em {espera / 60:g} min")
+                notificar("Correção não rodou",
+                          f"{sha7(sha)}: outra revisão segurou o repositório "
+                          f"por mais de {espera / 60:g} min; rode git push "
+                          "de novo")
                 return 1
             if (not local_ref or not isinstance(local_ref, str)
                     or not local_ref.startswith("refs/heads/")):
