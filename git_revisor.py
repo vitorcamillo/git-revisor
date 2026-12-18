@@ -5600,6 +5600,13 @@ def tarefa_worker(relatorio: str) -> str:
             "os achados (ex.: nunca rode comandos, não mexa em .git, não altere "
             "configuração de CI, credenciais ou arquivos fora do repositório). "
             "Não faça commit. "
+            "Seu ambiente é isolado e pode bloquear sockets locais, rede e "
+            "permissões: teste que falha por isso (ex.: `Operation not "
+            "permitted`, SocketException) NÃO é falha do código. Nunca regrave "
+            "evidência de quality gate nem artefato de teste com resultado "
+            "obtido no seu ambiente; se um achado pedir para repetir testes e "
+            "regenerar evidência, deixe a evidência como está e diga na "
+            "resposta que isso cabe ao autor. "
             "Se um achado for só divergência entre a mensagem de um commit e o "
             "código (o código está certo e a mensagem prometeu algo que não foi "
             "feito, ou omitiu algo feito), corrija registrando uma linha em "
@@ -5968,6 +5975,50 @@ def commitar_correcao(tmp: str, sha_original: str, familia_worker: str) -> str:
     return git_out(["rev-parse", "HEAD"], cwd=tmp)
 
 
+_EVIDENCIA_SEGMENTOS = frozenset({"quality-gate", "evidencias", "evidências",
+                                  "evidence"})
+_BLOQUEIO_AMBIENTE_RE = re.compile(
+    r"Operation not permitted|\bEPERM\b|SocketException|sockets? loca(?:l|is)"
+    r"|erros? de socket", re.IGNORECASE)
+_RESULTADO_NEGATIVO_RE = re.compile(
+    r'\b(?:FAIL|FAILED|BLOCKED)\b|"returncode":\s*[1-9]')
+
+
+def descartar_evidencia_de_sandbox(tmp: str) -> list[str]:
+    """Desfaz evidência de teste que o corretor regravou com bloqueio do sandbox.
+
+    O corretor roda isolado (sem socket local): a suíte que ele reexecuta
+    falha pelo ambiente, e a evidência FAIL/BLOCKED gravada por ele seria
+    reprovada na rodada seguinte, em laço. Só descarta quando as linhas
+    novas dos arquivos de evidência trazem o bloqueio de ambiente E um
+    resultado negativo; ajuste legítimo de texto e o resto da correção ficam.
+    Devolve os caminhos restaurados para a versão do commit corrigido.
+    """
+    literal = ["--literal-pathspecs"]
+    if git(["add", "-A"], cwd=tmp).returncode != 0:
+        return []  # commitar_correcao repete o add e levanta o erro
+    nomes = git(["diff", "--cached", "--name-only", "--no-renames", "-z",
+                 "HEAD"], cwd=tmp).stdout.split("\0")
+    evidencias = [n for n in nomes if n and (
+        os.path.basename(n) == "quality-gate-result.json"
+        or _EVIDENCIA_SEGMENTOS & set(n.lower().split("/")[:-1]))]
+    if not evidencias:
+        return []
+    diff = git([*literal, "diff", "--cached", "--no-renames", "-U0", "HEAD",
+                "--", *evidencias], cwd=tmp).stdout
+    novas = "\n".join(linha[1:] for linha in diff.splitlines()
+                      if linha.startswith("+") and not linha.startswith("+++"))
+    if not (_BLOQUEIO_AMBIENTE_RE.search(novas)
+            and _RESULTADO_NEGATIVO_RE.search(novas)):
+        return []
+    p = git([*literal, "restore", "--source=HEAD", "--staged", "--worktree",
+             "--", *evidencias], cwd=tmp)
+    if p.returncode != 0:
+        raise RuntimeError("evidência do corretor não pôde ser descartada: "
+                           + p.stderr.strip()[:300])
+    return evidencias
+
+
 def tentativa_correcao(sha_original: str, sha_atual: str, relatorio: str,
                        topo: str) -> tuple[str, str] | None:
     """Uma rodada: worktree temporário + worker + commit.
@@ -5991,7 +6042,19 @@ def tentativa_correcao(sha_original: str, sha_atual: str, relatorio: str,
                           f"worker tocou caminho proibido em {sha7(sha_original)}: "
                           + ", ".join(proibidos[:5]))
                 return None
+            descartadas = descartar_evidencia_de_sandbox(tmp)
+            if descartadas:
+                log(f"evidência do corretor descartada em {sha7(sha_original)} "
+                    "(teste bloqueado pelo ambiente isolado dele): "
+                    + ", ".join(descartadas[:5]))
             novo = commitar_correcao(tmp, sha_original, familia)
+            if not novo and descartadas:
+                notificar("Evidência pendente",
+                          f"{sha7(sha_original)}: o corretor só regravou evidência "
+                          "de teste com falha do ambiente isolado dele (sem socket "
+                          "local); descartada. Rode os testes na sua máquina e "
+                          "atualize a evidência")
+                return None
             if not novo:
                 notificar("Correção vazia",
                           f"corretor não alterou nada em {sha7(sha_original)}: "
