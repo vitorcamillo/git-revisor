@@ -2043,17 +2043,19 @@ def familia_revisor(saida: str) -> str:
 MESMO_MODELO = ("glm", "muse")
 
 
+def familias_incompativeis(shas: list[str]) -> frozenset[str]:
+    autoras = frozenset(f for sha in shas
+                        if (f := familia_worker_de(sha)) in REVISAO_ORDEM_PADRAO)
+    return autoras | {"desconhecido"} if autoras else autoras
+
+
 def autorrevisao(shas: list[str], familias: set[str]) -> bool:
     """True se a família revisora também fez a correção.
 
     Rodapé ausente ('desconhecido') também conta: sem assinatura do
     revisor não há prova de revisão independente.
     """
-    for sha in shas:
-        familia = familia_worker_de(sha)
-        if familia in REVISAO_ORDEM_PADRAO and {familia, "desconhecido"} & familias:
-            return True
-    return False
+    return not familias_incompativeis(shas).isdisjoint(familias)
 
 
 # Ordem da revisão sem ordem.json válido: a cadeia histórica do codex-ask.
@@ -4497,7 +4499,8 @@ def conferir_aceite_partes(repo: str, commits: str, aceite: str, texto: str,
                            total: int, chaves: list[str],
                            risco_alto: list[str] | None,
                            contexto_repo: str | None,
-                           arvore: str | None = None) -> tuple[str, str, str | None]:
+                           arvore: str | None = None,
+                           incompativeis: frozenset[str] = frozenset()) -> tuple[str, str, str | None]:
     """Conferência final de aceite: uma chamada extra após todas aprovarem.
 
     Devolve (veredito, saída, família do revisor). A árvore revisada
@@ -4512,7 +4515,7 @@ def conferir_aceite_partes(repo: str, commits: str, aceite: str, texto: str,
                         contexto_repo, aceite, True)
     if cache_parte_ativo(repo) and cache_veredito_ativo(repo):
         familia_cache = ler_cache_parte(chave)
-        if familia_cache is not None:
+        if familia_cache is not None and familia_cache not in incompativeis:
             log("conferência de aceite em cache")
             return ("APROVADO", "", familia_cache)
     prompt = montar_prompt_conferencia(
@@ -4533,7 +4536,8 @@ def revisar_por_partes(texto: str, repo: str, commits: str,
                        evidencia: str | None = None,
                        contexto_repo: str | None = None,
                        delta_correcao: str | None = None,
-                       arvore: str | None = None) -> tuple[str, str, set[str]]:
+                       arvore: str | None = None,
+                       incompativeis: frozenset[str] = frozenset()) -> tuple[str, str, set[str]]:
     """Revisa o texto em partes; APROVADO só se TODAS as partes aprovarem.
 
     Qualquer REPROVADO reprova o conjunto (relatório = concatenação das partes
@@ -4578,7 +4582,7 @@ def revisar_por_partes(texto: str, repo: str, commits: str,
         if total > 1 and aceite:
             veredito_c, saida_c, familia_c = conferir_aceite_partes(
                 repo, commits, aceite, texto, total, chaves, risco_alto,
-                contexto_repo, arvore=arvore)
+                contexto_repo, arvore=arvore, incompativeis=incompativeis)
             somadas = set(familias)
             if familia_c is not None:
                 somadas.add(familia_c)
@@ -4591,7 +4595,7 @@ def revisar_por_partes(texto: str, repo: str, commits: str,
     if cache_parte_ativo(repo) and cache_veredito_ativo(repo):
         for i, chave in enumerate(chaves):
             familia = ler_cache_parte(chave)
-            if familia is not None:
+            if familia is not None and familia not in incompativeis:
                 familia_cache[i] = familia
     n_cache = len(familia_cache)
     if total > 1:
@@ -4810,7 +4814,7 @@ def gravar_cache_veredito(chave: str, resumo: str, familias: set[str]) -> None:
 
 
 def revisar_diff(base: str, ponta: str, topo: str, commits: str,
-                 **kw) -> tuple[str, str, set[str]]:
+                 shas: list[str] | None = None, **kw) -> tuple[str, str, set[str]]:
     """Revisa o diff base→ponta com cache de APROVADO por par de árvores.
 
     Mesmo conteúdo base→ponta (amend, rebase sem conflito, re-push após
@@ -4824,6 +4828,8 @@ def revisar_diff(base: str, ponta: str, topo: str, commits: str,
     de árvore anteriores à conferência final não são reaproveitadas. A
     árvore da ponta é repassada à conferência final de aceite.
     """
+    # A mesma árvore pode reaparecer com outra autoria após amend ou rebase.
+    incompativeis = familias_incompativeis(shas if shas is not None else [ponta])
     arvore_ponta = arvore_de(ponta)
     chave = f"{arvore_de(base)}-{arvore_ponta}"
     aceite = aceite_da_intencao(kw.get("intencao"))
@@ -4841,12 +4847,14 @@ def revisar_diff(base: str, ponta: str, topo: str, commits: str,
             dados = None  # JSON inválido = sem cache
         if (isinstance(dados, dict) and isinstance(dados.get("resumo"), str)
                 and isinstance(dados.get("familias"), list)
-                and all(isinstance(f, str) for f in dados["familias"])):
+                and all(isinstance(f, str) for f in dados["familias"])
+                and incompativeis.isdisjoint(dados["familias"])):
             log(f"veredito em cache para a árvore {chave}")
             return ("APROVADO", dados["resumo"] + " (cache de árvore)",
                     set(dados["familias"]))
     kw.setdefault("contexto_repo", ler_contexto_repo(ponta))
     kw.setdefault("arvore", arvore_ponta)
+    kw["incompativeis"] = incompativeis
     veredito, saida, familias = revisar_por_partes(diff_entre(base, ponta),
                                                    topo, commits, **kw)
     if (veredito == "APROVADO" and familias
@@ -5835,7 +5843,7 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                     else intencao_commits(novos_ia, ponta=local_sha))
         veredito, saida, familias = revisar_diff(
             base_ia, local_sha, topo,
-            resumo_commits(novos_ia),
+            resumo_commits(novos_ia), shas=novos,
             contexto=(resumo_commits(contexto_ia) if contexto_ia else None),
             risco_alto=caminhos_alto if risco == "alto" else None,
             intencao=intencao,
@@ -5884,7 +5892,7 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                     extra_grupo.pop("intencao") if "intencao" in extra_grupo
                     else intencao_commits(grupo, ponta=ponta_grupo))
                 veredito_grupo, saida_grupo, familias_grupo = revisar_diff(
-                    base_grupo, ponta_grupo, topo, resumo_commits(grupo),
+                    base_grupo, ponta_grupo, topo, resumo_commits(grupo), shas=grupo,
                     contexto=(resumo_commits(contexto_grupo)
                               if contexto_grupo else None),
                     risco_alto=(altos_grupo
@@ -7027,7 +7035,8 @@ def fluxo_correcao(sha_original: str, relatorio: str, topo: str,
                                       aceite_de=[*lote, anterior]),
             evidencia=evidencia_gate(anterior),
             delta_correcao=diff_entre(sha_original, anterior),
-            arvore=arvore_de(anterior))
+            arvore=arvore_de(anterior),
+            incompativeis=familias_incompativeis([anterior]))
         if veredito_ant != "APROVADO" and ia_primeiro:
             log(f"check completo evitado: IA {veredito_ant} antes do check")
         if veredito_ant == "APROVADO":
@@ -7097,7 +7106,8 @@ def fluxo_correcao(sha_original: str, relatorio: str, topo: str,
                                       aceite_de=[*lote, novo]),
             evidencia=evidencia_gate(novo),
             delta_correcao=delta,
-            arvore=arvore_de(novo))
+            arvore=arvore_de(novo),
+            incompativeis=familias_incompativeis(corrigidos))
         if veredito != "APROVADO" and ia_primeiro:
             log(f"check completo evitado: IA {veredito} antes do check")
         if veredito == "APROVADO":
@@ -7225,7 +7235,7 @@ def revisar_lote(lote: list[str], topo: str) -> int:
             return 0
         if not ia_primeiro:
             veredito, saida, familias = revisar_diff(
-                base_lote, sha, topo, resumo_commits(lote),
+                base_lote, sha, topo, resumo_commits(lote), shas=lote,
                 risco_alto=caminhos_alto if risco == "alto" else None,
                 intencao=intencao_commits(lote, ponta=sha),
                 evidencia=evidencia_gate(sha))
@@ -7236,7 +7246,7 @@ def revisar_lote(lote: list[str], topo: str) -> int:
                 veredito, saida, familias = "REPROVADO", relatorio_rapido, set()
             else:
                 veredito, saida, familias = revisar_diff(
-                    base_lote, sha, topo, resumo_commits(lote),
+                    base_lote, sha, topo, resumo_commits(lote), shas=lote,
                     risco_alto=caminhos_alto if risco == "alto" else None,
                     intencao=intencao_commits(lote, ponta=sha),
                     evidencia=evidencia_gate(sha))

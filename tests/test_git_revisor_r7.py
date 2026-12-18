@@ -74,6 +74,30 @@ def _pasta_partes() -> Path:
     return mod.base_dir() / "partes"
 
 
+@pytest.mark.parametrize("autor", ["codex", "claude"])
+def test_retentativa_ignora_autorrevisao_em_todos_os_caches(
+        repo: Path, monkeypatch: pytest.MonkeyPatch, autor: str) -> None:
+    monkeypatch.setattr(mod, "arvore_de", str)
+    monkeypatch.setattr(mod, "familia_worker_de", lambda _sha: autor)
+    monkeypatch.setattr(mod, "diff_entre", lambda *_: _texto())
+    monkeypatch.setattr(mod, "ler_contexto_repo", lambda _: None)
+
+    def revisar():
+        return mod.revisar_diff("base", "ponta", str(repo), "feat: x",
+                                intencao=mod.MARCADOR_ACEITE + "\n1. funciona")
+
+    _ia(monkeypatch, f"--- {autor}-ask: modo review ---")
+    assert mod.autorrevisao(["ponta"], revisar()[2])
+    outra = "claude" if autor == "codex" else "codex"
+    estado = _ia(monkeypatch, f"--- {outra}-ask: modo review ---")
+    veredito, _, familias = revisar()
+    assert veredito == "APROVADO"
+    assert familias == {outra}
+    assert estado["chamadas"] == 3  # duas partes e conferência final
+    assert "cache de árvore" in revisar()[1]
+    assert estado["chamadas"] == 3
+
+
 def test_duas_partes_aprovadas_reaproveitam_cache(
         repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """2ª chamada idêntica faz 0 chamadas de IA e devolve APROVADO."""
