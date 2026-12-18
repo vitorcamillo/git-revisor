@@ -243,7 +243,7 @@ def test_montar_prompt_com_marcador_traz_regra_media() -> None:
     prompt = mod.montar_prompt("DIFFXYZ", "repo", "abc1234",
                                intencao=intencao)
     assert "é problema MEDIA (reprova)" in prompt
-    assert "ACEITE: <atendidos>/<total>" in prompt
+    assert "ACEITE: <atendidos>/<conferidos>" in prompt
 
 
 def test_montar_prompt_sem_marcador_sem_regra_aceite() -> None:

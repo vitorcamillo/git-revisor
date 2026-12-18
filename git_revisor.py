@@ -2524,11 +2524,12 @@ def montar_prompt(diff_texto: str, repo: str, commits: str,
                 "linha `- [MEDIA] aceite N — o que falta — correção "
                 "sugerida`; critério atendido não gera linha. Se o critério "
                 "depender de código fora do diff, confira no repositório "
-                "antes de reprovar; sem conseguir conferir, registre como "
-                "BAIXA. Errata não dispensa critério de aceite e critério "
+                "antes de reprovar; critério que você não conseguir conferir "
+                "não gera linha nenhuma (nem BAIXA) e fica fora do total do "
+                "ACEITE. Errata não dispensa critério de aceite e critério "
                 "nunca justifica bug, falha de segurança ou teste faltando. "
                 "Antes da linha INTENCAO, inclua uma linha exatamente "
-                "`ACEITE: <atendidos>/<total>`.")
+                "`ACEITE: <atendidos>/<conferidos>`.")
             if multipartes:
                 partes.append(
                     "Esta é só uma parte do diff: critério cujo código não "
@@ -4477,9 +4478,9 @@ def montar_prompt_conferencia(repo: str, commits: str, aceite: str,
         f"Arquivos alterados: {lista}",
         "Formato da resposta:",
         "- uma linha por critério não atendido: `- [MEDIA] aceite N — o que falta — correção sugerida`",
-        "- sem conseguir conferir um critério: `- [BAIXA] aceite N — não foi possível conferir`",
+        "- critério que não der para conferir não gera linha (nem BAIXA) e fica fora do total do ACEITE",
         "- se todos estiverem atendidos: `- nenhum problema relevante`",
-        "- penúltima linha exatamente `ACEITE: <atendidos>/<total>`",
+        "- penúltima linha exatamente `ACEITE: <atendidos>/<conferidos>`",
         "- ÚLTIMA linha exatamente `VEREDITO: APROVADO` ou `VEREDITO: REPROVADO`.",
         "Reprove somente se houver critério não atendido (MEDIA).",
     ]
