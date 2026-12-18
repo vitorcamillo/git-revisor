@@ -210,7 +210,8 @@ INTENCAO_RE = re.compile(
     r"^\s*INTENCAO:\s*(CUMPRIDA|PARCIAL|NAO_VERIFICAVEL)\s*$")
 ACEITE_RE = re.compile(r"^\s*ACEITE:\s*(\d+/\d+|NAO_VERIFICAVEL)\s*$")
 TRAILER_WORKER = "Revisor-Worker"
-SEM_HERDAR = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY")
+SEM_HERDAR = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+              "GIT_OBJECT_DIRECTORY")
 USO = ("uso: git revisor hook pre-commit|post-commit|pre-push <remote> <url> | "
        "revisar <sha> | revisar-adiado <sha> | corrigir <sha> | "
        "corrigir-push <sha> | retentar-push <sha> | retomar [--todos] | "
@@ -5090,8 +5091,12 @@ def _disparar_sob_lock(local_sha: str, remote: str, remote_ref: str,
     try:
         dados["pid"] = proc.pid
         _gravar_pedido(caminho, dados)
-    except OSError:
-        pass
+    except OSError as exc:
+        # Não liberar o lock com um filho vivo sem PID no pedido.
+        proc.kill()
+        proc.wait()
+        log(f"retentar-push: não consegui gravar o PID em {caminho}: {exc}")
+        return False
     log(f"retentar-push disparado para {sha7(local_sha)} (pid {proc.pid})")
     return True
 

@@ -93,6 +93,32 @@ def _base(**extra) -> dict:
 
 # ---------------------------------------------------------------- critério 1
 
+def test_falha_ao_gravar_pid_encerra_filho_sob_lock(repo, monkeypatch):
+    monkeypatch.setattr(mod, "_ler_cmdline", _cmdline(None))
+    arq = _escrever(_base(pid=111))
+    gravar = mod._gravar_pedido
+    eventos = []
+
+    def falhar_no_pid(caminho, dados):
+        if "pid" in dados:
+            raise OSError("sem espaço")
+        gravar(caminho, dados)
+
+    def esperar():
+        with (arq.parent / ".retomada.lock").open() as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        eventos.append("wait")
+
+    filho = SimpleNamespace(pid=PID_NOVO, kill=lambda: eventos.append("kill"), wait=esperar)
+    popen = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kw:
+                        filho if "retentar-push" in argv else popen(argv, **kw))
+    monkeypatch.setattr(mod, "_gravar_pedido", falhar_no_pid)
+    assert mod.retomar_retentativas_orfas(str(repo)) == 0
+    assert eventos == ["kill", "wait"]
+
+
 def test_pedido_com_pid_morto_e_redisparado(repo, monkeypatch, popen_falso):
     monkeypatch.setattr(mod, "_ler_cmdline", _cmdline(None))
     arq = _escrever(_base(pid=111))
@@ -228,6 +254,7 @@ def test_cmd_retomar_todos_uma_vez_por_git_common_dir(repo, tmp_path, monkeypatc
     outro = tmp_path / "outro"
     subprocess.run(["git", "init", "-q", str(outro)], check=True)
     monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(repo / ".git"))
     cache = tmp_path / "cache" / "git-revisor"
     for nome, origem in (("a-1", str(repo)), ("b-2", str(repo)),
                          ("c-3", str(tmp_path / "sumiu")), ("d-4", str(outro))):
@@ -241,6 +268,7 @@ def test_cmd_retomar_todos_uma_vez_por_git_common_dir(repo, tmp_path, monkeypatc
     def run_falso(argv, *args, **kwargs):
         if argv[-1:] == ["retomar"]:
             assert "GIT_DIR" not in kwargs["env"]
+            assert "GIT_COMMON_DIR" not in kwargs["env"]
             chamadas.append((list(argv), kwargs.get("cwd")))
             return subprocess.CompletedProcess(argv, 0, "retomar: 0 retentativa(s) retomada(s)\n", "")
         return real_run(argv, *args, **kwargs)
