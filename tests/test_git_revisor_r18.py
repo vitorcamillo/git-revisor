@@ -395,8 +395,41 @@ def test_reprovacao_identica_rebaseada_nao_chama_ia(
         ([original], original, RELATORIO_REPROVADO),
         ([rebaseado], rebaseado, RELATORIO_REPROVADO)]
     assert f"idênticos aos de {original[:7]}" in capsys.readouterr().out
-    assert mod.reprovacao_herdavel([rebaseado], rebaseado) == (
-        original, RELATORIO_REPROVADO)  # a origem não é trocada pelo herdeiro
+    registro = mod._ler_json(mod._arquivo_reprovacao_patch([rebaseado]))
+    assert registro["ponta"] == original
+    chamadas = _ia_aprova(monkeypatch)
+    assert mod.revisar_intervalo([rebaseado], rebaseado, str(repo), []) == 0
+    assert len(chamadas) == 1
+
+
+def test_reprovacao_grupo_rebaseado_reaproveita_relatorio(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _base, original, _z, rebaseado = _cenario_rebase(repo)
+    fim_novo = _commit(repo, {"y.txt": "y"}, "feat: y")
+    _git(repo, "checkout", "-q", original)
+    _git(repo, "cherry-pick", fim_novo)
+    chamadas = []
+
+    def revisar(*args, shas, **kwargs):
+        if len(shas) > 1:
+            return "GRANDE_DEMAIS", "", set()
+        chamadas.append(shas)
+        return "REPROVADO", RELATORIO_REPROVADO, {"codex"}
+
+    _mocks_intervalo(monkeypatch, ia=revisar)
+    monkeypatch.setattr(mod, "grupos_do_push", lambda lote: [[s] for s in lote])
+    for inicio, fim in [(original, _sha(repo)), (rebaseado, fim_novo)]:
+        assert mod.revisar_intervalo([inicio, fim], fim, str(repo), []) == 1
+        assert mod.ler_relatorio(inicio) == RELATORIO_REPROVADO
+    assert chamadas == [[original]]
+
+
+def test_reprovacao_falha_ao_ler_aprovacao_da_origem(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _base, original, _z, rebaseado = _cenario_rebase(repo)
+    _push_reprovado(repo, monkeypatch, original)
+    monkeypatch.setattr(mod, "esta_aprovado", _proibido_os)
+    assert mod.reprovacao_herdavel([rebaseado], rebaseado) is None
 
 
 @pytest.mark.parametrize("mudanca", ["conteudo", "mensagem", "config", "ilegivel"])
@@ -428,7 +461,6 @@ def test_reprovacao_mesmo_sha_ou_origem_aprovada_nao_herda(
     _base, original, _z, rebaseado = _cenario_rebase(repo)
     _push_reprovado(repo, monkeypatch, original)
     assert mod.reprovacao_herdavel([original], original) is None
-    assert mod.reprovacao_herdavel([rebaseado], rebaseado) is not None
     assert mod.reprovacao_herdavel([], rebaseado) is None
     mod.marcar_aprovado(original, "ok", familia="codex")
     assert mod.reprovacao_herdavel([rebaseado], rebaseado) is None

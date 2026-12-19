@@ -1720,6 +1720,13 @@ def _arquivo_reprovacao_patch(shas: list[str]) -> Path | None:
     return base_dir() / "reprovados-patch" / chave
 
 
+def _salvar_reprovacao(arquivo: Path, dados: dict) -> None:
+    temporario = arquivo.with_name(f"{arquivo.name}.{os.getpid()}.tmp")
+    temporario.write_text(json.dumps(dados, ensure_ascii=False) + "\n",
+                          encoding="utf-8")
+    os.replace(temporario, arquivo)
+
+
 def gravar_reprovacao_patch(shas: list[str], ponta: str, relatorio: str) -> None:
     """Guarda o relatório da IA que reprovou o lote; falha aqui só vai ao log."""
     try:
@@ -1729,11 +1736,8 @@ def gravar_reprovacao_patch(shas: list[str], ponta: str, relatorio: str) -> None
         if arquivo is None:
             return
         arquivo.parent.mkdir(parents=True, exist_ok=True)
-        temporario = arquivo.with_name(f"{arquivo.name}.{os.getpid()}.tmp")
-        temporario.write_text(json.dumps(
-            {"quando": agora_iso(), "ponta": ponta, "relatorio": relatorio},
-            ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(temporario, arquivo)
+        _salvar_reprovacao(arquivo, {"quando": agora_iso(), "ponta": ponta,
+                                     "relatorio": relatorio})
     except (OSError, RuntimeError) as exc:
         log(f"reprovação por patch não gravada: {exc}")
 
@@ -1751,17 +1755,23 @@ def reprovacao_herdavel(shas: list[str], ponta: str,
         if not aprovacao_por_patch_ativa(topo):
             return None
         arquivo = _arquivo_reprovacao_patch(shas)
-        dados = _ler_json(arquivo) if arquivo is not None else None
+        if arquivo is None:
+            return None
+        dados = _ler_json(arquivo)
+        if dados is None:
+            return None
+        origem, relatorio = dados.get("ponta"), dados.get("relatorio")
+        herdeiros = dados.setdefault("herdeiros", [])
+        if (not isinstance(origem, str) or not isinstance(relatorio, str)
+                or not relatorio.strip() or origem == ponta
+                or not isinstance(herdeiros, list) or ponta in herdeiros
+                or esta_aprovado(origem)):
+            return None
+        herdeiros.append(ponta)
+        _salvar_reprovacao(arquivo, dados)
+        return origem, relatorio
     except (OSError, RuntimeError):
         return None
-    if dados is None:
-        return None
-    origem, relatorio = dados.get("ponta"), dados.get("relatorio")
-    if (not isinstance(origem, str) or not isinstance(relatorio, str)
-            or not relatorio.strip() or origem == ponta
-            or esta_aprovado(origem)):
-        return None
-    return origem, relatorio
 
 
 def prefixo_herdado(novos: list[str],
@@ -5972,17 +5982,24 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                 intencao_grupo = (
                     extra_grupo.pop("intencao") if "intencao" in extra_grupo
                     else intencao_commits(grupo, ponta=ponta_grupo))
-                veredito_grupo, saida_grupo, familias_grupo = revisar_diff(
-                    base_grupo, ponta_grupo, topo, resumo_commits(grupo), shas=grupo,
-                    contexto=(resumo_commits(contexto_grupo)
-                              if contexto_grupo else None),
-                    risco_alto=(altos_grupo
-                                if risco_grupo == "alto" else None),
-                    intencao=intencao_grupo,
-                    evidencia=evidencia_gate(ponta_grupo),
-                    **extra_grupo)
-                if veredito_grupo == "REPROVADO":
-                    gravar_ancora(base_grupo, ponta_grupo, saida_grupo)
+                repetida = reprovacao_herdavel(grupo, ponta_grupo, topo)
+                if repetida is not None:
+                    veredito_grupo, saida_grupo, familias_grupo = (
+                        "REPROVADO", repetida[1], set())
+                    log(f"grupo {indice}: reprovação reaproveitada de {sha7(repetida[0])}")
+                else:
+                    veredito_grupo, saida_grupo, familias_grupo = revisar_diff(
+                        base_grupo, ponta_grupo, topo, resumo_commits(grupo), shas=grupo,
+                        contexto=(resumo_commits(contexto_grupo)
+                                  if contexto_grupo else None),
+                        risco_alto=(altos_grupo
+                                    if risco_grupo == "alto" else None),
+                        intencao=intencao_grupo,
+                        evidencia=evidencia_gate(ponta_grupo),
+                        **extra_grupo)
+                    if veredito_grupo == "REPROVADO":
+                        gravar_ancora(base_grupo, ponta_grupo, saida_grupo)
+                        gravar_reprovacao_patch(grupo, ponta_grupo, saida_grupo)
                 if ia_primeiro and veredito_grupo != "APROVADO":
                     log(f"check completo evitado: IA {veredito_grupo} "
                         "antes do check")
