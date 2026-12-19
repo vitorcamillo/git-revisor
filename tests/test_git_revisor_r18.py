@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -356,3 +358,146 @@ def test_intervalo_check_primeiro_herdado_passa_so_herdados(
     assert mod.revisar_intervalo([rebaseado], rebaseado, str(repo), []) == 0
     assert chamadas and chamadas[0].get("so_herdados") is True
     assert mod.esta_aprovado(rebaseado)
+
+
+RELATORIO_REPROVADO = "- [ALTA] x.txt:1 — defeito\nVEREDITO: REPROVADO"
+
+
+def _push_reprovado(repo: Path, monkeypatch: pytest.MonkeyPatch,
+                    sha: str) -> list[tuple]:
+    """Reprova `sha` pela IA; devolve as chamadas a `caminho_correcao_push`."""
+    correcoes: list[tuple] = []
+    _mocks_intervalo(monkeypatch, ia=lambda *a, **k: (
+        "REPROVADO", RELATORIO_REPROVADO, {"codex"}))
+    monkeypatch.setattr(mod, "caminho_correcao_push",
+                        lambda *a, **k: correcoes.append(a) or 1)
+    assert mod.revisar_intervalo([sha], sha, str(repo), []) == 1
+    monkeypatch.setattr(mod, "revisar_diff", _proibido("revisar_diff"))
+    return correcoes
+
+
+def _ia_aprova(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
+    """Troca a IA por uma que aprova e registra as chamadas."""
+    chamadas: list[tuple] = []
+    monkeypatch.setattr(mod, "revisar_diff", lambda *a, **k: (
+        chamadas.append(a) or ("APROVADO", "ok\n--- codex-ask: x", {"codex"})))
+    return chamadas
+
+
+def test_reprovacao_identica_rebaseada_nao_chama_ia(
+        repo: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    """X reprovado; X' (rebase limpo) herda o relatório e segue ao corretor."""
+    _base, original, _z, rebaseado = _cenario_rebase(repo)
+    correcoes = _push_reprovado(repo, monkeypatch, original)
+    assert mod.revisar_intervalo([rebaseado], rebaseado, str(repo), []) == 1
+    assert mod.ler_relatorio(rebaseado) == RELATORIO_REPROVADO
+    assert [(c[0], c[1], c[2]) for c in correcoes] == [
+        ([original], original, RELATORIO_REPROVADO),
+        ([rebaseado], rebaseado, RELATORIO_REPROVADO)]
+    assert f"idênticos aos de {original[:7]}" in capsys.readouterr().out
+    assert mod.reprovacao_herdavel([rebaseado], rebaseado) == (
+        original, RELATORIO_REPROVADO)  # a origem não é trocada pelo herdeiro
+
+
+@pytest.mark.parametrize("mudanca", ["conteudo", "mensagem", "config", "ilegivel"])
+def test_reprovacao_nao_herdada_chama_ia(
+        repo: Path, monkeypatch: pytest.MonkeyPatch, mudanca: str) -> None:
+    """Conteúdo/mensagem novos, config desligada ou registro ruim: IA roda."""
+    _base, original, _z, rebaseado = _cenario_rebase(repo)
+    _push_reprovado(repo, monkeypatch, original)
+    if mudanca == "conteudo":
+        (repo / "x.txt").write_text("conteudo x corrigido\n", encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "--amend", "--no-edit")
+    elif mudanca == "mensagem":
+        _git(repo, "commit", "-q", "--amend", "-m", "feat: x\n\nAceite:\n1. ok")
+    elif mudanca == "config":
+        _git(repo, "config", "revisor.aprovacaoPorPatch", "false")
+    else:
+        for arquivo in (mod.base_dir() / "reprovados-patch").iterdir():
+            arquivo.write_text("{quebrado", encoding="utf-8")
+    ponta = _sha(repo)
+    chamadas = _ia_aprova(monkeypatch)
+    assert mod.revisar_intervalo([ponta], ponta, str(repo), []) == 0
+    assert len(chamadas) == 1 and mod.esta_aprovado(ponta)
+
+
+def test_reprovacao_mesmo_sha_ou_origem_aprovada_nao_herda(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """O mesmo sha é revisado de novo; origem aprovada depois não reprova X'."""
+    _base, original, _z, rebaseado = _cenario_rebase(repo)
+    _push_reprovado(repo, monkeypatch, original)
+    assert mod.reprovacao_herdavel([original], original) is None
+    assert mod.reprovacao_herdavel([rebaseado], rebaseado) is not None
+    assert mod.reprovacao_herdavel([], rebaseado) is None
+    mod.marcar_aprovado(original, "ok", familia="codex")
+    assert mod.reprovacao_herdavel([rebaseado], rebaseado) is None
+    assert mod.revisar_intervalo([rebaseado], rebaseado, str(repo), []) == 0
+
+
+def test_reprovacao_do_check_nao_vira_registro(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Só reprovação da IA é guardada; falha de check não bloqueia X'."""
+    _base, original, _z, _rebaseado = _cenario_rebase(repo)
+    _mocks_intervalo(monkeypatch, ia=lambda *a, **k: (
+        "APROVADO", "ok\n--- codex-ask: x", {"codex"}))
+    monkeypatch.setattr(mod, "rodar_checks",
+                        lambda *a, **k: (False, "- [ALTA] check — falhou"))
+    monkeypatch.setattr(mod, "caminho_correcao_push", lambda *a, **k: 1)
+    assert mod.revisar_intervalo([original], original, str(repo), []) == 1
+    assert not (mod.base_dir() / "reprovados-patch").exists()
+
+
+def test_reprovacao_sem_impressao_nao_grava(repo: Path) -> None:
+    """Commit raiz não tem impressão: nada é gravado nem herdado."""
+    raiz = _commit(repo, {"a.txt": "base\n"}, "base A")
+    mod.gravar_reprovacao_patch([raiz], raiz, RELATORIO_REPROVADO)
+    assert not (mod.base_dir() / "reprovados-patch").exists()
+    assert mod.reprovacao_herdavel([raiz], "outro") is None
+
+
+def test_faxina_remove_reprovacao_por_patch_velha(repo: Path) -> None:
+    """Faxina apaga registro velho de `reprovados-patch/` e mantém o recente."""
+    _git(repo, "config", "revisor.retencaoEstadoDias", "1")
+    pasta = mod.base_dir() / "reprovados-patch"
+    pasta.mkdir(parents=True, exist_ok=True)
+    velha, nova = pasta / "velha", pasta / "nova"
+    for arquivo in (velha, nova):
+        arquivo.write_text("{}\n", encoding="utf-8")
+    antigo = time.time() - 3 * 86400
+    os.utime(velha, (antigo, antigo))
+    mod.faxina_repo(str(repo))
+    assert not velha.exists() and nova.exists()
+
+
+def test_reprovacao_mesmo_sha_reenviado_chama_ia(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reenvio do mesmo sha reprovado é revisado de novo, não herdado."""
+    _base, original, _z, rebaseado = _cenario_rebase(repo)
+    _push_reprovado(repo, monkeypatch, original)
+    _push_reprovado(repo, monkeypatch, _z)  # 2º registro na pasta já criada
+    assert len(list((mod.base_dir() / "reprovados-patch").iterdir())) == 2
+    chamadas = _ia_aprova(monkeypatch)
+    assert mod.revisar_intervalo([original], original, str(repo), []) == 0
+    assert len(chamadas) == 1
+
+
+def test_reprovacao_falha_de_gravacao_ou_leitura_nao_derruba(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Disco ou git falhando: vai ao log na gravação e vira None na leitura."""
+    _base, original, _z, rebaseado = _cenario_rebase(repo)
+    avisos: list[str] = []
+    monkeypatch.setattr(mod, "log", avisos.append)
+    _git(repo, "config", "revisor.aprovacaoPorPatch", "false")
+    mod.gravar_reprovacao_patch([original], original, RELATORIO_REPROVADO)
+    assert not (mod.base_dir() / "reprovados-patch").exists() and not avisos
+    _git(repo, "config", "revisor.aprovacaoPorPatch", "true")
+    monkeypatch.setattr(mod.os, "replace", _proibido_os)
+    mod.gravar_reprovacao_patch([original], original, RELATORIO_REPROVADO)
+    assert avisos == ["reprovação por patch não gravada: disco cheio"]
+    monkeypatch.setattr(mod, "impressao_commit", _proibido_os)
+    assert mod.reprovacao_herdavel([rebaseado], rebaseado) is None
+
+
+def _proibido_os(*_args: object, **_kwargs: object):
+    raise OSError("disco cheio")

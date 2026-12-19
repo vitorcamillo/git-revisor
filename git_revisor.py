@@ -1710,6 +1710,60 @@ def aprovacao_herdavel(sha: str) -> dict | None:
             "requer": marcador.get("requer")}
 
 
+def _arquivo_reprovacao_patch(shas: list[str]) -> Path | None:
+    """Arquivo da reprovação do lote, pela impressão de cada commit em ordem."""
+    impressoes = [impressao_commit(sha) for sha in shas]
+    if not impressoes or any(i is None for i in impressoes):
+        return None
+    chave = hashlib.sha256(
+        "\n".join(i[0] for i in impressoes).encode("ascii")).hexdigest()
+    return base_dir() / "reprovados-patch" / chave
+
+
+def gravar_reprovacao_patch(shas: list[str], ponta: str, relatorio: str) -> None:
+    """Guarda o relatório da IA que reprovou o lote; falha aqui só vai ao log."""
+    try:
+        if not aprovacao_por_patch_ativa():
+            return
+        arquivo = _arquivo_reprovacao_patch(shas)
+        if arquivo is None:
+            return
+        arquivo.parent.mkdir(parents=True, exist_ok=True)
+        temporario = arquivo.with_name(f"{arquivo.name}.{os.getpid()}.tmp")
+        temporario.write_text(json.dumps(
+            {"quando": agora_iso(), "ponta": ponta, "relatorio": relatorio},
+            ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(temporario, arquivo)
+    except (OSError, RuntimeError) as exc:
+        log(f"reprovação por patch não gravada: {exc}")
+
+
+def reprovacao_herdavel(shas: list[str], ponta: str,
+                        topo: str | None = None) -> tuple[str, str] | None:
+    """(ponta reprovada, relatório) de outro push com os mesmos commits.
+
+    Mesmos patches e mensagens (`impressao_commit`) em outro sha: rebase
+    limpo ou reenvio sem mudança. Mesmo sha, ponta original já aprovada,
+    registro ilegível ou `revisor.aprovacaoPorPatch=false`: None, e a
+    revisão roda normalmente.
+    """
+    try:
+        if not aprovacao_por_patch_ativa(topo):
+            return None
+        arquivo = _arquivo_reprovacao_patch(shas)
+        dados = _ler_json(arquivo) if arquivo is not None else None
+    except (OSError, RuntimeError):
+        return None
+    if dados is None:
+        return None
+    origem, relatorio = dados.get("ponta"), dados.get("relatorio")
+    if (not isinstance(origem, str) or not isinstance(relatorio, str)
+            or not relatorio.strip() or origem == ponta
+            or esta_aprovado(origem)):
+        return None
+    return origem, relatorio
+
+
 def prefixo_herdado(novos: list[str],
                     topo: str | None = None,
                     ja_aprovados: list[str] | None = None) -> list[tuple[str, dict]]:
@@ -5845,10 +5899,17 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                 log(f"qa: não disparado: {exc}")
             return 0
     # gitleaks acima cobre o intervalo inteiro; a IA vê só os pendentes
+    repetida = reprovacao_herdavel(novos_ia, local_sha, topo) if novos_ia else None
     if not novos_ia:
         veredito, saida, familias = ("APROVADO",
                                      "aprovação reaproveitada por patch",
                                      set())
+    elif repetida is not None:
+        veredito, saida, familias = "REPROVADO", repetida[1], set()
+        log(f"reprovação reaproveitada de {sha7(repetida[0])}: mesmo conteúdo")
+        print("revisor: commits e mensagens idênticos aos de "
+              f"{sha7(repetida[0])}, já reprovado; relatório reaproveitado "
+              "sem nova revisão (mude o código ou a mensagem para revisar de novo)")
     else:
         base_ia = pai1_ou_vazio(novos_ia[0])
         ancora = buscar_ancora(novos_ia, base_ia, topo, ponta=local_sha)
@@ -5870,6 +5931,7 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
             **extra)
         if veredito == "REPROVADO":
             gravar_ancora(base_ia, local_sha, saida)
+            gravar_reprovacao_patch(novos_ia, local_sha, saida)
     familias_ia = set(familias)
     familias = set(familias) | {
         f for _, dados in herdados for f in dados["familia"].split(",") if f}
@@ -11168,7 +11230,8 @@ def faxina_repo(topo: str) -> dict[str, int]:
             base = None
         if base is not None:
             for sub in ("relatorios", "aprovados", "checks-ok", "partes",
-                        "arvores", "deteccao", "aprovados-patch", "ancoras"):
+                        "arvores", "deteccao", "aprovados-patch", "ancoras",
+                        "reprovados-patch"):
                 try:
                     pasta = base / sub
                     if not pasta.is_dir():

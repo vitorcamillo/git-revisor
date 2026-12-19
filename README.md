@@ -143,7 +143,7 @@ git config revisor.checkFinal selecionado
 git config revisor.autopush true
 ```
 
-`revisor.aprovacaoPorPatch` (padrão `true`): commit rebaseado sem mudança de conteúdo herda a aprovação do sha anterior (impressão do patch + mensagem, mais estrita que `git patch-id`); gitleaks e checks rodam de novo; conflito resolvido à mão muda a impressão e é revisado de novo; registro em `.git/revisor/relatorios/<sha>.md` e no log.
+`revisor.aprovacaoPorPatch` (padrão `true`): commit rebaseado sem mudança de conteúdo herda a aprovação do sha anterior (impressão do patch + mensagem, mais estrita que `git patch-id`); gitleaks e checks rodam de novo; conflito resolvido à mão muda a impressão e é revisado de novo; registro em `.git/revisor/relatorios/<sha>.md` e no log. A mesma impressão reaproveita a reprovação: push cujos commits novos são idênticos (patch e mensagem) aos de um push já reprovado recebe o mesmo relatório sem nova revisão e segue para a correção; mudar o código ou a mensagem volta à revisão normal.
 
 ## Como funciona
 
