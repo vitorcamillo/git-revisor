@@ -229,3 +229,34 @@ def test_inconclusivo_em_parte_sem_cache_vale_para_o_todo(
     assert estado["chamadas"] == 3  # só a parte B foi ao revisor
     assert "a.txt" not in estado["prompts"][-1]
     assert familias == {"codex"}
+
+
+@pytest.mark.parametrize("paralelo", ["1", "3"])
+def test_correcao_do_codex_revisada_sem_codex_nas_threads(
+        repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        paralelo: str) -> None:
+    """Partes (em sequência ou em threads) e conferência pulam a família autora."""
+    _git(repo, "config", "revisor.paralelo", paralelo)
+    config = tmp_path / "config" / "git-revisor"
+    config.mkdir(parents=True)
+    (config / "ordem.json").write_text(json.dumps(
+        {"correcao": ["codex", "claude", "glm", "muse"]}), encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("REVISOR_CMD_REVISAR", raising=False)
+    monkeypatch.setattr(mod.shutil, "which", lambda nome: f"/bin/{nome}")
+    monkeypatch.setattr(mod, "MAX_DIFF_BYTES", LIMITE)
+    for nome, valor in (("arvore_de", str), ("diff_entre", lambda *_: _texto()),
+                        ("familia_worker_de", lambda _sha: "codex"),
+                        ("ler_contexto_repo", lambda _: None)):
+        monkeypatch.setattr(mod, nome, valor)
+    chamados: list[str] = []
+
+    def chamar(cmd, _cwd, _args, _limite, stderr_out=None, env_extra=None):
+        chamados.append(cmd[0])
+        return 0, "ok\n--- claude-ask: modo=plan ---\nVEREDITO: APROVADO"
+    monkeypatch.setattr(mod, "chamar_comando", chamar)
+    veredito, _, familias = mod.revisar_diff(
+        "base", "ponta", str(repo), "fix: x",
+        intencao=mod.MARCADOR_ACEITE + "\n1. funciona")
+    assert (veredito, familias) == ("APROVADO", {"claude"})
+    assert chamados == ["claude-ask"] * 3  # duas partes e conferência final

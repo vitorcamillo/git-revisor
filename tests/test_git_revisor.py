@@ -320,7 +320,11 @@ def test_correcao_usa_worker_reserva(repo, monkeypatch, tmp_path):
 
 
 def test_correcao_usa_terceiro_worker(repo, monkeypatch, tmp_path):
-    """GLM, Muse e Luna falhando, a correção sai pelo último worker (Opus 5.5)."""
+    """GLM, Muse e Luna falhando, a correção sai pelo último worker (Opus 5.5).
+
+    Rodapé codex no stub: revisor independente do worker que corrigiu.
+    """
+    monkeypatch.setenv("STUB_RODAPE", "--- codex-ask: modo=review gpt-6-astra ---")
     monkeypatch.setenv("WORKER_FALHA", "1")
     monkeypatch.setenv("WORKER_FALHA_MUSE", "1")
     monkeypatch.setenv("WORKER_FALHA2", "1")
@@ -1323,7 +1327,7 @@ def test_push_correcao_glm_exige_revisor_independente(repo, monkeypatch, capsys)
     sha = commit_correcao_glm(repo, "a.txt", "correcao\n")
     assert pre_push(repo, monkeypatch, sha) == 1
     saida = capsys.readouterr().out
-    assert "precisa de revisor independente (Codex/Claude)" in saida
+    assert "precisa de revisor independente;" in saida
     assert "REVISOR_PULAR=1 git push" in saida
     assert marcadores(repo) == set()
     monkeypatch.setenv("STUB_RODAPE", "--- codex-ask: modo=review gpt-6-astra ---")

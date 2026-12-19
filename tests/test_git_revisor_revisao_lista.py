@@ -319,3 +319,42 @@ def test_cotas_paralelas_preservam_outras_familias(tmp_path, monkeypatch):
         assert list(map(mod.sem_cota_ate, familias)) == [1, 2, 3, 4]
         list(pool.map(mod.limpar_sem_cota, familias[:-1]))
     assert [mod.sem_cota_ate(f) for f in familias] == [None, None, None, 4]
+
+
+def test_lista_pula_quem_fez_a_correcao_e_nao_vaza(tmp_path, monkeypatch) -> None:
+    """Correção do codex: a revisão sai pelo Claude; a próxima volta ao codex."""
+    _ambiente(tmp_path, monkeypatch, LISTA_USUARIO)
+    chamadas = _fake_chamadas(monkeypatch, _sempre(0, SAIDA_OK))
+    evitar = frozenset({"codex", "desconhecido"})
+    assert mod.revisar_evitando(evitar, "p", str(tmp_path)) == ("APROVADO", SAIDA_OK)
+    assert mod.revisar_com_ia("p", str(tmp_path)) == ("APROVADO", SAIDA_OK)
+    assert [c["cmd"][0] for c in chamadas] == ["claude-ask", "codex-ask"]
+
+
+def test_lista_toda_evitada_e_sem_cota(tmp_path, monkeypatch) -> None:
+    _ambiente(tmp_path, monkeypatch, LISTA_USUARIO)
+    chamadas = _fake_chamadas(monkeypatch, _sempre(0, SAIDA_OK))
+    evitar = frozenset(mod.REVISAO_ORDEM_PADRAO)
+    assert mod.revisar_evitando(evitar, "p", str(tmp_path)) == ("SEM_COTA", "")
+    assert chamadas == []
+
+
+def test_marcar_sem_cota_cria_pastas_que_faltam(tmp_path, monkeypatch) -> None:
+    _ambiente(tmp_path, monkeypatch)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "novo" / "estado"))
+    mod.marcar_sem_cota("codex", 123)
+    assert mod.sem_cota_ate("codex") == 123
+
+
+def test_falha_ao_gravar_cota_nao_deixa_temporario(tmp_path, monkeypatch) -> None:
+    _ambiente(tmp_path, monkeypatch)
+    mod.marcar_sem_cota("codex", 1)
+
+    def falha(*_args):
+        raise OSError("disco cheio")
+    monkeypatch.setattr(mod.os, "replace", falha)
+    mod.marcar_sem_cota("claude", 2)
+    pasta = mod.arquivo_cota_workers().parent
+    assert sorted(p.name for p in pasta.iterdir()) == ["cota-workers.json",
+                                                       "cota-workers.lock"]
+    assert (mod.sem_cota_ate("codex"), mod.sem_cota_ate("claude")) == (1, None)

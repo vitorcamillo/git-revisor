@@ -2063,6 +2063,19 @@ REVISAO_ORDEM_PADRAO = ("codex", "claude", "muse", "glm")
 # Teto do degrau Muse/GLM na revisão (o mesmo do codex-ask); o prazo
 # total da revisão (TEMPO_REVISOR) continua valendo por cima.
 TEMPO_DEGRAU_REVISAO = 1080
+# Famílias que a lista pula nesta revisão: as que fizeram a correção revisada.
+_REVISAO_EVITAR: ContextVar[frozenset[str]] = ContextVar(
+    "revisao_evitar", default=frozenset())
+
+
+def revisar_evitando(evitar: frozenset[str], prompt: str,
+                     cwd: str) -> tuple[str, str]:
+    """revisar_com_ia sem as famílias `evitar` (vale também dentro de thread)."""
+    token = _REVISAO_EVITAR.set(evitar)
+    try:
+        return revisar_com_ia(prompt, cwd)
+    finally:
+        _REVISAO_EVITAR.reset(token)
 
 
 def familias_revisao() -> tuple[str, ...]:
@@ -2126,8 +2139,9 @@ def revisar_com_ia(prompt: str, cwd: str) -> tuple[str, str]:
 
     Com REVISOR_CMD_REVISAR, um comando só (como antes). Sem ele, percorre
     as famílias na ordem da lista do painel (`familias_revisao`), cada uma
-    com o modelo e o esforço escolhidos lá: família sem cota registrada ou
-    com wrapper fora do PATH é pulada; exit 75 (marca a cota) ou 124 passa
+    com o modelo e o esforço escolhidos lá: família autora da correção em
+    revisão (`revisar_evitando`), sem cota registrada ou com wrapper fora do
+    PATH é pulada; exit 75 (marca a cota) ou 124 passa
     para a próxima; outro código para (ERRO, sem queimar a próxima); lista
     esgotada = SEM_COTA. TEMPO_REVISOR vale para a lista inteira.
     """
@@ -2139,7 +2153,11 @@ def revisar_com_ia(prompt: str, cwd: str) -> tuple[str, str]:
                                        limite)
         return _veredito_da_saida(cmd, codigo, saida)
     fim = time.monotonic() + limite
+    evitar = _REVISAO_EVITAR.get()
     for familia in familias_revisao():
+        if familia in evitar:
+            log(f"revisor {familia} pulado: fez a correção em revisão")
+            continue
         ate = sem_cota_ate(familia)
         if ate is not None and ate > time.time():
             log(f"revisor {familia} pulado: sem cota")
@@ -4520,7 +4538,7 @@ def conferir_aceite_partes(repo: str, commits: str, aceite: str, texto: str,
             return ("APROVADO", "", familia_cache)
     prompt = montar_prompt_conferencia(
         repo, commits, aceite, arquivos_do_diff(texto), total)
-    veredito, saida = revisar_com_ia(prompt, repo)
+    veredito, saida = revisar_evitando(incompativeis, prompt, repo)
     familia = familia_revisor(saida)
     log(f"conferência de aceite: {veredito}")
     if veredito == "APROVADO" and familia not in set(MESMO_MODELO) | {"desconhecido"}:
@@ -4642,7 +4660,8 @@ def revisar_por_partes(texto: str, repo: str, commits: str,
         primeiro_inconclusivo: int | None = None
         with concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(paralelo, len(pendentes))) as executor:
-            futuros = {i: executor.submit(revisar_com_ia, prompts[i], repo)
+            futuros = {i: executor.submit(revisar_evitando, incompativeis,
+                                          prompts[i], repo)
                        for i in pendentes}
             for pos, i in enumerate(pendentes):
                 resultados[i] = futuros[i].result()
@@ -4688,7 +4707,7 @@ def revisar_por_partes(texto: str, repo: str, commits: str,
     reprovadas: list[str] = []
     familias = set(familia_cache.values())
     for i in pendentes:
-        veredito, saida = revisar_com_ia(prompts[i], repo)
+        veredito, saida = revisar_evitando(incompativeis, prompts[i], repo)
         concluidas += 1
         if total > 1:
             publicar_fase("revisando", parte=concluidas, partes=total)
