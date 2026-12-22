@@ -1608,6 +1608,20 @@ def aprovacao_por_patch_ativa(topo: str | None = None) -> bool:
     return (valor or "true").lower() != "false"
 
 
+def envio_rapido_herdado(so_herdados: bool, topo: str | None = None) -> bool:
+    """Push só com aprovação reaproveitada usa o check final selecionado.
+
+    Vale mesmo com `revisor.checkFinal=completo`: o conteúdo já passou
+    pela suíte antes do rebase, e a suíte da árvore nova roda em fundo.
+    `revisor.envioRapidoHerdado` (padrão true); só `false` desliga.
+    """
+    if not so_herdados:
+        return False
+    p = git(["config", "--get", "revisor.envioRapidoHerdado"], cwd=topo)
+    valor = p.stdout.strip() if p.returncode == 0 else ""
+    return (valor or "true").lower() != "false"
+
+
 def _git_bytes(args: list[str], entrada: bytes | None = None) -> bytes | None:
     """Saída crua do git (sem trocar byte inválido); None se falhar."""
     try:
@@ -3963,13 +3977,16 @@ def disparar_suite_completa(local_sha: str, base: str, topo: str) -> None:
 
 
 def disparar_suite_fundo_se_preciso(novos: list[str], local_sha: str,
-                                    topo: str, base: str) -> None:
+                                    topo: str, base: str,
+                                    so_herdados: bool = False) -> None:
     """Dispara a suíte completa em fundo após um push APROVADO.
 
-    Só com `revisor.checkFinal=selecionado` e sem os checks completos da
+    Só com `revisor.checkFinal=selecionado`, ou push só com aprovação
+    reaproveitada (`envio_rapido_herdado`), e sem os checks completos da
     árvore já em cache (ver `suite_completa_em_cache`).
     """
-    if not novos or not check_final_selecionado(topo):
+    if not novos or not (check_final_selecionado(topo)
+                         or envio_rapido_herdado(so_herdados, topo)):
         return
     if suite_completa_em_cache(local_sha, topo, base):
         return
@@ -4153,7 +4170,9 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
     arquivos = [linha.strip() for linha in p_diff.stdout.splitlines()
                 if linha.strip()]
     caminho_falha = base_dir() / "suite-falhou.json"
-    selecionado = check_final_selecionado(topo) and not forcar_completo
+    selecionado = ((check_final_selecionado(topo)
+                    or envio_rapido_herdado(so_herdados, topo))
+                   and not forcar_completo)
     # só repassa a reconferência quando existe: quem substitui estas funções
     # (testes, extensões) com a assinatura antiga continua valendo
     extra = {"reconferir": reconferir} if reconferir is not None else {}
@@ -5711,7 +5730,8 @@ def _precisa_vaga(sha: str, topo: str, base: str,
                if (c := _parse_check_manual(linha)) is not None]
     if not manuais and not _auto_check_ativo(topo):
         return False
-    selecionado = check_final_selecionado(topo)
+    selecionado = (check_final_selecionado(topo)
+                   or envio_rapido_herdado(so_herdados, topo))
     registro = (base_dir() / "suite-falhou.json").exists()
     falha = selecionado and registro and _falha_ancestral(sha, topo)[1]
     if not falha and _so_sem_check(base, sha, topo):
@@ -6076,7 +6096,8 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                   f"revisados, {len(herdados)} com aprovação reaproveitada")
         else:
             print(f"revisor: push aprovado; {len(novos)} commit(s) revisados")
-        disparar_suite_fundo_se_preciso(novos, local_sha, topo, base)
+        disparar_suite_fundo_se_preciso(novos, local_sha, topo, base,
+                                        so_herdados=not novos_ia)
         try:
             disparar_qa(novos, local_sha, topo, base, remote, remote_ref)
         except Exception as exc:

@@ -295,6 +295,22 @@ def test_intervalo_lote_herdado_mais_novo(
     assert marcador_novo is not None and marcador_novo.get("herdado_de") is None
 
 
+def test_intervalo_avisa_a_suite_em_fundo_se_o_push_e_so_herdado(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Só o push 100% herdado pede a suíte em fundo como `so_herdados`."""
+    _base, original, _z, rebaseado = _cenario_rebase(repo)
+    mod.marcar_aprovado(original, "ok", familia="codex")
+    pedidos: list[object] = []
+    _mocks_intervalo(monkeypatch, ia=lambda *a, **k: (
+        "APROVADO", "tudo certo\n--- codex-ask: x", {"codex"}))
+    monkeypatch.setattr(mod, "disparar_suite_fundo_se_preciso",
+                        lambda *a, **k: pedidos.append(k.get("so_herdados")))
+    assert mod.revisar_intervalo([rebaseado], rebaseado, str(repo), []) == 0
+    novo = _commit(repo, {"y.txt": "novo\n"}, "feat: y")
+    assert mod.revisar_intervalo([rebaseado, novo], novo, str(repo), []) == 0
+    assert pedidos == [True, False]
+
+
 def test_intervalo_herdado_com_check_falho_bloqueia(
         repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Herdado com checks vermelhos: bloqueia e X' não fica aprovado."""

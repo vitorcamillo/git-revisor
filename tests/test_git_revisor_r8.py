@@ -146,6 +146,77 @@ def test_so_herdados_nao_forca_completo_por_build(
     assert any("aprovação reaproveitada" in l for l in logs)
 
 
+def _repo_herdado(repo: Path) -> str:
+    """Check manual, `checkFinal` padrão (completo) e um commit de teste."""
+    _git(repo, "config", "revisor.check", "@ /usr/bin/python3 -m pytest -q")
+    _commit(repo, {"tests/test_x.py": "def test_a():\n    assert True\n"},
+            "feat: base")
+    return _commit(repo, {"tests/test_x.py": "def test_a():\n    assert 1\n"},
+                   "fix: x")
+
+
+def test_herdado_com_check_final_completo_roda_selecionado(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Aceite 1 e 3: só o push 100% herdado troca o completo pelo selecionado."""
+    sha = _repo_herdado(repo)
+    estado = _capturar_execucao(monkeypatch)
+    assert mod.rodar_checks(sha, str(repo), so_herdados=True) == (True, "")
+    assert estado["rotulo"] == "check-selecionado"
+    assert mod.rodar_checks(sha, str(repo)) == (True, "")
+    assert estado["rotulo"] == "check"
+    assert [c[1] for c in estado["checks"]][-1] == list(_PYTEST)
+
+
+def test_herdado_com_envio_rapido_desligado_roda_completo(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Aceite 4: `revisor.envioRapidoHerdado=false` mantém o completo."""
+    sha = _repo_herdado(repo)
+    _git(repo, "config", "revisor.envioRapidoHerdado", "FALSE")
+    estado = _capturar_execucao(monkeypatch)
+    assert mod.rodar_checks(sha, str(repo), so_herdados=True) == (True, "")
+    assert estado["rotulo"] == "check"
+    assert mod.envio_rapido_herdado(True, str(repo)) is False
+
+
+def test_herdado_dispara_suite_em_fundo_e_falha_forca_completo(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Aceite 2: suíte da árvore nova em fundo; falha registrada volta ao completo."""
+    sha = _repo_herdado(repo)
+    base = mod.pai1_ou_vazio(sha)
+    disparos: list[str] = []
+    monkeypatch.setattr(mod, "disparar_suite_completa",
+                        lambda s, b, t: disparos.append(s))
+    mod.disparar_suite_fundo_se_preciso([sha], sha, str(repo), base)
+    assert disparos == []
+    mod.disparar_suite_fundo_se_preciso([sha], sha, str(repo), base,
+                                        so_herdados=True)
+    assert disparos == [sha]
+    _git(repo, "config", "revisor.envioRapidoHerdado", "false")
+    mod.disparar_suite_fundo_se_preciso([sha], sha, str(repo), base,
+                                        so_herdados=True)
+    assert disparos == [sha]
+    _git(repo, "config", "--unset", "revisor.envioRapidoHerdado")
+    mod._gravar_suite_falhou(sha, base, "suíte quebrou")
+    estado = _capturar_execucao(monkeypatch)
+    assert mod.rodar_checks(sha, str(repo), so_herdados=True) == (True, "")
+    assert estado["rotulo"] == "check"
+    assert not (mod.base_dir() / "suite-falhou.json").exists()
+    assert mod._precisa_vaga(sha, str(repo), base, so_herdados=True) is True
+
+
+def test_vaga_de_herdado_segue_a_falha_registrada_da_suite(
+        repo: Path) -> None:
+    """Falha ancestral registrada: só o herdado ignora o atalho de semCheck."""
+    _git(repo, "config", "revisor.check", "@ /usr/bin/python3 -m pytest -q")
+    _git(repo, "config", "--add", "revisor.semCheck", "docs/**")
+    ruim = _commit(repo, {"tests/test_x.py": "def test_a():\n    assert 1\n"},
+                   "feat: base")
+    sha = _commit(repo, {"docs/a.md": "a\n"}, "docs: a")
+    mod._gravar_suite_falhou(ruim, mod.pai1_ou_vazio(ruim), "quebrou")
+    assert mod._precisa_vaga(sha, str(repo), ruim, so_herdados=True) is True
+    assert mod._precisa_vaga(sha, str(repo), ruim) is False
+
+
 def test_selecionado_check_nao_selecionavel_roda_original(
         repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`selecionado` com comando sem seleção: roda o comando original."""
