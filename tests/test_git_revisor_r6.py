@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import fcntl
 import importlib.util
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -97,6 +99,16 @@ def test_rodar_checks_lock_ocupado_real(
     assert mod.check_ocupado(rel)
     depois = set(pasta_cache.glob("*")) if pasta_cache.exists() else set()
     assert depois == antes
+
+
+def test_lock_ocupado_nao_herda_a_espera_da_retentativa() -> None:
+    """Suíte rodada por um push em fundo não espera 90 min pelo lock."""
+    alvo = f"{Path(__file__).resolve()}::test_rodar_checks_lock_ocupado_real"
+    p = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", alvo],
+        cwd=_ARQUIVO.resolve().parent, capture_output=True, text=True,
+        timeout=120, env={**os.environ, "REVISOR_RETENTATIVA": "1"})
+    assert p.returncode == 0, p.stdout + p.stderr
 
 
 # ---------------------------------------------------------- check_ocupado
