@@ -424,6 +424,17 @@ def test_falha_da_suite_segue_o_commit_rebaseado(
     assert rotulos == ["check", "check"] and not registro.exists()
 
 
+def test_vaga_do_herdado_vale_a_falha_de_antes_do_rebase(repo: Path) -> None:
+    """Falha no sha antigo reserva a vaga mesmo com diff só de semCheck."""
+    base, original, z, rebaseado = _cenario_rebase(repo)
+    _git(repo, "config", "revisor.check", "@ ./run.sh")
+    _git(repo, "config", "--add", "revisor.semCheck", "x.txt")
+    mod._gravar_suite_falhou(original, base, "suíte quebrou")
+    topo = str(repo)
+    assert mod._precisa_vaga(rebaseado, topo, z, so_herdados=True) is True
+    assert mod._precisa_vaga(rebaseado, topo, z) is False
+
+
 def test_falha_da_suite_nao_segue_outro_conteudo_nem_branch_viva(
         repo: Path) -> None:
     """Conteúdo diferente, commit sem impressão ou ainda em branch: não vale."""
