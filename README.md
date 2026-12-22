@@ -125,6 +125,7 @@ Os checks determinísticos e o comportamento por repositório saem da configura�
 | `revisor.checkRapido` | `true` | Filtro rápido antes da IA; com `false`, o filtro é desligado. |
 | `revisor.checkFinal` | `completo` | Com `selecionado`, o check final roda só os testes ligados ao diff. |
 | `revisor.envioRapidoHerdado` | `true` | Push só com commits de aprovação reaproveitada (rebase sem mudança) roda o check final selecionado e envia; a suíte completa da árvore nova roda em fundo e, se falhar, o próximo push roda a completa. Com `false`, segue `revisor.checkFinal`. |
+| `revisor.travaPorBranch` | `false` | Com `true`, revisões de branches diferentes do mesmo repositório rodam ao mesmo tempo, e a mesma branch entra em fila; checks continuam limitados por `revisor.vagasChecks`; push com várias refs e `pendentes` usam a trava do repositório inteiro. |
 | `revisor.autoCheck` | `true` | Com `false`, desliga a detecção automática de testes. |
 | `revisor.ordem` | `ia-primeiro` | Com `check-primeiro`, o check completo roda antes da IA. |
 | `revisor.autopush` | `false` | Com `true`, empurra sozinho após aprovar ou aplicar a correção. |

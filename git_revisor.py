@@ -347,6 +347,7 @@ def habilitado() -> bool:
 
 
 _CORRIGINDO_NO_PUSH = ContextVar("corrigindo_no_push", default=False)
+_CORRECAO_POR_BRANCH = ContextVar("correcao_por_branch", default=False)
 
 
 def autopush_ativo() -> bool:
@@ -544,6 +545,8 @@ def espera_checks() -> float:
 
     Na retentativa de push (`REVISOR_RETENTATIVA=1`), o maior entre
     `TEMPO_ESPERA_CHECK` e `revisor.retentarEsperaLockMin` (padrão 90 min).
+    Na correção de push em fundo com trava por branch (`_CORRECAO_POR_BRANCH`),
+    o maior entre `TEMPO_ESPERA_CHECK` e `corrigir_espera_lock_s()`.
     No pre-push em primeiro plano, `revisor.esperaChecksPush` (padrão
     `TEMPO_ESPERA_CHECK_PUSH`); esgotada, o check devolve CHECK_OCUPADO e o
     push é segurado com `retentar-push`. Em fundo, `TEMPO_ESPERA_CHECK`.
@@ -553,6 +556,8 @@ def espera_checks() -> float:
         return max(0.0, prazo - time.monotonic())
     if os.environ.get("REVISOR_RETENTATIVA") == "1":
         return max(TEMPO_ESPERA_CHECK, retentar_espera_lock_s())
+    if _CORRECAO_POR_BRANCH.get():
+        return max(TEMPO_ESPERA_CHECK, corrigir_espera_lock_s())
     if not _PUSH_PRIMEIRO_PLANO:
         return TEMPO_ESPERA_CHECK
     try:
@@ -893,16 +898,22 @@ def fase_atual() -> str | None:
 
 @contextmanager
 def trava(timeout_s: float | None = None,
-          arquivo: Path | None = None) -> Iterator[bool]:
-    """Segura o lock exclusivo (flock) do repositório; devolve True se conseguiu.
+          arquivo: Path | None = None,
+          compartilhada: bool = False,
+          publicar: bool | None = None) -> Iterator[bool]:
+    """Segura o lock (flock) do repositório; devolve True se conseguiu.
 
     timeout_s=None espera indefinidamente; 0 tenta uma única vez; >0 espera até
-    o limite. O lock é sempre liberado ao sair.
+    o limite. `compartilhada=True` usa LOCK_SH; `publicar` força (ou desliga)
+    a publicação da fase de fila, independente de `arquivo`. O lock é sempre
+    liberado ao sair.
     """
     caminho = arquivo if arquivo is not None else base_dir() / "lock"
     caminho.parent.mkdir(parents=True, exist_ok=True)
     arq = caminho.open("w")
-    publicar_fila = arquivo is None and timeout_s != 0
+    modo = fcntl.LOCK_SH if compartilhada else fcntl.LOCK_EX
+    publicar_fila = ((arquivo is None if publicar is None else publicar)
+                     and timeout_s != 0)
     anterior: str | None = None
     if publicar_fila:
         anterior = fase_atual()
@@ -911,7 +922,7 @@ def trava(timeout_s: float | None = None,
     try:
         if timeout_s is None:
             try:
-                fcntl.flock(arq, fcntl.LOCK_EX)
+                fcntl.flock(arq, modo)
                 ok = True
             except OSError:
                 ok = False
@@ -919,7 +930,7 @@ def trava(timeout_s: float | None = None,
             fim = time.monotonic() + timeout_s
             while True:
                 try:
-                    fcntl.flock(arq, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(arq, modo | fcntl.LOCK_NB)
                     ok = True
                     break
                 except BlockingIOError:
@@ -938,6 +949,79 @@ def trava(timeout_s: float | None = None,
             except OSError:
                 pass
         arq.close()
+
+
+def trava_por_branch() -> bool:
+    """`revisor.travaPorBranch` (padrão false); só `true` liga."""
+    return cfg("travaPorBranch", "false").lower() == "true"
+
+
+def arquivo_trava_branch(ref: str) -> Path:
+    """Arquivo da trava por branch `ref`.
+
+    Nunca apagar: unlink com alguém esperando pelo arquivo quebra o flock
+    (o caminho novo passa a ser outro arquivo).
+    """
+    chave = hashlib.sha1(ref.encode("utf-8")).hexdigest()[:16]
+    return base_dir() / "travas" / f"{chave}.lock"
+
+
+def ref_da_trava(itens: list[tuple[str, str | None]], topo: str) -> str | None:
+    """Chave da trava por branch dos itens (local_sha, local_ref); None se não única.
+
+    A chave de cada item é `local_ref` quando é `refs/heads/`; senão a branch
+    atual de `topo` (`git symbolic-ref -q HEAD`) se `local_sha` é ancestral de
+    HEAD; senão `commit:<local_sha>`. Devolve a chave se todos os itens forem
+    iguais; lista vazia ou chaves diferentes usam a trava do repositório
+    inteiro (None).
+    """
+    if not itens:
+        return None
+    chaves: list[str] = []
+    for local_sha, local_ref in itens:
+        if isinstance(local_ref, str) and local_ref.startswith("refs/heads/"):
+            chave = local_ref
+        else:
+            atual = git(["symbolic-ref", "-q", "HEAD"], cwd=topo)
+            branch = atual.stdout.strip() if atual.returncode == 0 else ""
+            if (branch
+                    and git(["merge-base", "--is-ancestor", local_sha, "HEAD"],
+                            cwd=topo).returncode == 0):
+                chave = branch
+            else:
+                chave = f"commit:{local_sha}"
+        chaves.append(chave)
+    primeira = chaves[0]
+    return primeira if all(c == primeira for c in chaves) else None
+
+
+@contextmanager
+def trava_revisao(timeout_s: float | None,
+                  ref: str | None) -> Iterator[bool]:
+    """Trava por branch quando ligada e `ref` dada; senão a trava de sempre.
+
+    A trava da branch vem primeiro (EX) para não segurar a do repositório
+    enquanto espera; depois segura a do repositório em modo compartilhado
+    pelo tempo restante do timeout.
+    """
+    if ref is None or not trava_por_branch():
+        with trava(timeout_s) as ok:
+            yield ok
+        return
+    inicio = time.monotonic()
+    with trava(timeout_s, arquivo=arquivo_trava_branch(ref),
+               publicar=True) as minha:
+        if not minha:
+            yield False
+            return
+        if timeout_s is None:
+            resto: float | None = None
+        elif timeout_s == 0:
+            resto = 0
+        else:
+            resto = max(0.0, timeout_s - (time.monotonic() - inicio))
+        with trava(resto, compartilhada=True) as ok:
+            yield ok
 
 
 def arquivo_trava_checks() -> Path:
@@ -1211,16 +1295,15 @@ def _baixar_prioridade() -> None:
         pass
 
 
-def lock_ocupado() -> bool:
-    """True se algum processo está com o lock do revisor neste repositório."""
+def _trava_presa(caminho: Path, modo: int) -> bool:
+    """True se `caminho` está preso em flock incompatível com `modo` (sonda NB)."""
     try:
-        pasta = base_dir()
-        pasta.mkdir(parents=True, exist_ok=True)
-        arq = (pasta / "lock").open("w")
+        caminho.parent.mkdir(parents=True, exist_ok=True)
+        arq = caminho.open("w")
     except (OSError, RuntimeError):
         return False
     try:
-        fcntl.flock(arq, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(arq, modo | fcntl.LOCK_NB)
         fcntl.flock(arq, fcntl.LOCK_UN)
         return False
     except BlockingIOError:
@@ -1229,6 +1312,17 @@ def lock_ocupado() -> bool:
         return False
     finally:
         arq.close()
+
+
+def lock_ocupado(ref: str | None = None) -> bool:
+    """True se o lock do revisor (ou a trava por branch `ref`) está preso."""
+    try:
+        if ref is not None and trava_por_branch():
+            return (_trava_presa(arquivo_trava_branch(ref), fcntl.LOCK_EX)
+                    or _trava_presa(base_dir() / "lock", fcntl.LOCK_SH))
+        return _trava_presa(base_dir() / "lock", fcntl.LOCK_EX)
+    except (OSError, RuntimeError):
+        return False
 
 
 # ------------------------------------------------- push esperando (prioridade)
@@ -1531,6 +1625,29 @@ def _ler_json(caminho: Path) -> dict | None:
     return dados if isinstance(dados, dict) else None
 
 
+def _gravar_atomico(caminho: Path, texto: str) -> None:
+    """Grava `texto` em `caminho` de forma atômica (temporário em base_dir()).
+
+    O temporário fica em `base_dir()` (nunca na pasta de destino, cujo
+    conteúdo pode ser listado) e é apagado em erro; `os.replace` publica o
+    arquivo final. Em erro, o temporário é apagado e a exceção relançada.
+    """
+    pasta = base_dir()
+    pasta.mkdir(parents=True, exist_ok=True)
+    fd, temporario = tempfile.mkstemp(dir=str(pasta), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as arq:
+            arq.write(texto)
+        os.chmod(temporario, 0o644)
+        os.replace(temporario, caminho)
+    except BaseException:
+        try:
+            os.unlink(temporario)
+        except OSError:
+            pass
+        raise
+
+
 def _marcador_aprovado(sha: str) -> dict | None:
     """Marcador de aprovação do commit pelo sha, se houver."""
     return _ler_json(base_dir() / "aprovados" / sha)
@@ -1584,8 +1701,8 @@ def marcar_aprovado(sha: str, revisor: str, requer: str | None = None,
         dados["familia"] = familia[:200]
     if herdado_de:
         dados["herdado_de"] = herdado_de
-    (pasta / sha).write_text(json.dumps(dados, ensure_ascii=False) + "\n",
-                             encoding="utf-8")
+    _gravar_atomico(pasta / sha,
+                    json.dumps(dados, ensure_ascii=False) + "\n")
     if not herdado_de:
         gravar_aprovacao_patch(sha, revisor, familia, condicional=bool(requer))
 
@@ -1874,7 +1991,7 @@ def salvar_relatorio(sha: str, texto: str) -> None:
     """Guarda a última saída do revisor para o commit."""
     pasta = base_dir() / "relatorios"
     pasta.mkdir(parents=True, exist_ok=True)
-    (pasta / f"{sha}.md").write_text(texto, encoding="utf-8")
+    _gravar_atomico(pasta / f"{sha}.md", texto)
 
 
 def ler_relatorio(sha: str) -> str | None:
@@ -1888,8 +2005,8 @@ def marcar_inconclusivo(sha: str, motivo: str) -> None:
     pasta = base_dir() / "inconclusivos"
     pasta.mkdir(parents=True, exist_ok=True)
     dados = {"quando": agora_iso(), "motivo": motivo[:200]}
-    (pasta / sha).write_text(json.dumps(dados, ensure_ascii=False) + "\n",
-                             encoding="utf-8")
+    _gravar_atomico(pasta / sha,
+                    json.dumps(dados, ensure_ascii=False) + "\n")
 
 
 def limpar_inconclusivo(sha: str) -> None:
@@ -3025,9 +3142,7 @@ def _gravar_check_ok(caminho: Path, comando_str: str, dur: float) -> None:
         caminho.parent.mkdir(parents=True, exist_ok=True)
         dados = json.dumps({"quando": agora_iso(), "comando": comando_str,
                             "dur": round(dur, 1)}, ensure_ascii=False)
-        parcial = caminho.with_name(caminho.name + ".tmp")
-        parcial.write_text(dados + "\n", encoding="utf-8")
-        os.replace(parcial, caminho)
+        _gravar_atomico(caminho, dados + "\n")
     except (OSError, RuntimeError) as exc:
         log(f"cache de check não gravado: {exc}")
 
@@ -3046,8 +3161,8 @@ def _gravar_deteccao(
         pasta.mkdir(parents=True, exist_ok=True)
         dados = {"checks": [[c[0], c[1], c[2]] for c in checks],
                  "ausentes": list(ausentes or [])}
-        (pasta / f"{arvore}.v2.json").write_text(
-            json.dumps(dados, ensure_ascii=False) + "\n", encoding="utf-8")
+        _gravar_atomico(pasta / f"{arvore}.v2.json",
+                        json.dumps(dados, ensure_ascii=False) + "\n")
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         log(f"deteccao não gravada: {exc}")
 
@@ -3890,9 +4005,9 @@ def _gravar_suite_verde(sha: str) -> None:
     """Registra o último sha com a suíte completa verde (`suite-verde.json`)."""
     try:
         base_dir().mkdir(parents=True, exist_ok=True)
-        (base_dir() / "suite-verde.json").write_text(
-            json.dumps({"sha": sha, "quando": agora_iso()}) + "\n",
-            encoding="utf-8")
+        _gravar_atomico(
+            base_dir() / "suite-verde.json",
+            json.dumps({"sha": sha, "quando": agora_iso()}) + "\n")
     except OSError:
         pass
 
@@ -3941,8 +4056,8 @@ def disparar_suite_completa(local_sha: str, base: str, topo: str) -> None:
              "token": token}
     try:
         caminho.parent.mkdir(parents=True, exist_ok=True)
-        caminho.write_text(json.dumps(dados, ensure_ascii=False) + "\n",
-                           encoding="utf-8")
+        _gravar_atomico(caminho,
+                        json.dumps(dados, ensure_ascii=False) + "\n")
     except OSError as exc:
         log(f"suíte em fundo: não consegui gravar {caminho}: {exc}")
         return
@@ -3968,8 +4083,8 @@ def disparar_suite_completa(local_sha: str, base: str, topo: str) -> None:
             pass
     try:
         dados["pid"] = proc.pid
-        caminho.write_text(json.dumps(dados, ensure_ascii=False) + "\n",
-                           encoding="utf-8")
+        _gravar_atomico(caminho,
+                        json.dumps(dados, ensure_ascii=False) + "\n")
     except OSError:
         pass
     log(f"suíte completa em fundo disparada para {sha7(local_sha)} "
@@ -4018,10 +4133,19 @@ def _apagar_suite_fundo_se_minha(pid: int | None,
             pass
 
 
-def _apagar_suite_falhou() -> None:
-    """Apaga a falha pendente de suíte completa, se existir."""
+def _apagar_suite_falhou(sha: str | None = None) -> None:
+    """Apaga a falha pendente de suíte completa, se existir.
+
+    Com `sha`, só apaga quando o registro ainda é desse commit (nunca apaga
+    uma falha gravada depois por outro).
+    """
+    caminho = base_dir() / "suite-falhou.json"
+    if sha is not None:
+        dados = _ler_json(caminho)
+        if not isinstance(dados, dict) or dados.get("sha") != sha:
+            return
     try:
-        (base_dir() / "suite-falhou.json").unlink(missing_ok=True)
+        caminho.unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -4039,8 +4163,8 @@ def _gravar_suite_falhou(sha: str, base: str, relatorio: str) -> None:
         dados = {"sha": sha, "base": base,
                  "relatorio": relatorio[:MAX_RELATORIO],
                  "quando": agora_iso()}
-        (pasta / "suite-falhou.json").write_text(
-            json.dumps(dados, ensure_ascii=False) + "\n", encoding="utf-8")
+        _gravar_atomico(pasta / "suite-falhou.json",
+                        json.dumps(dados, ensure_ascii=False) + "\n")
     except (OSError, RuntimeError) as exc:
         log(f"suite-falhou não gravado: {exc}")
 
@@ -4205,6 +4329,7 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
     if vaga_reservada:
         extra["vaga_reservada"] = True
     falha_suite = False
+    sha_falha: str | None = None
     if selecionado and caminho_falha.exists():
         sha_falha, ancestral = _falha_ancestral(sha, topo, base, so_herdados)
         if ancestral:
@@ -4216,7 +4341,7 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
             # não existe mais em branch alguma — apagar, senão ficaria para sempre
             log("suíte falhou em commit que não está mais em branch "
                 f"({sha7(sha_falha) if sha_falha else '?'}); apagando a falha")
-            _apagar_suite_falhou()
+            _apagar_suite_falhou(sha_falha)
         else:
             log(f"suíte falhou em outra linha "
                 f"({sha7(sha_falha)}); ignorando")
@@ -4246,7 +4371,7 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
     ok, rel = _rodar_checks_completos(sha, topo, arquivos_check, abortar,
                                       **extra)
     if ok and falha_suite:
-        _apagar_suite_falhou()
+        _apagar_suite_falhou(sha_falha)
     return ok, rel
 
 
@@ -5392,8 +5517,8 @@ def disparar_correcao_push(novos: list[str], local_sha: str, remote: str,
     dados = {"novos": novos, "remote": remote, "remote_ref": remote_ref,
              "local_ref": local_ref, "quando": agora_iso()}
     try:
-        caminho.write_text(json.dumps(dados, ensure_ascii=False) + "\n",
-                           encoding="utf-8")
+        _gravar_atomico(caminho,
+                        json.dumps(dados, ensure_ascii=False) + "\n")
     except OSError as exc:
         log(f"push em fundo: não consegui gravar {caminho}: {exc}")
         return 1
@@ -5418,8 +5543,8 @@ def disparar_correcao_push(novos: list[str], local_sha: str, remote: str,
             pass
     try:
         dados["pid"] = proc.pid
-        caminho.write_text(json.dumps(dados, ensure_ascii=False) + "\n",
-                           encoding="utf-8")
+        _gravar_atomico(caminho,
+                        json.dumps(dados, ensure_ascii=False) + "\n")
     except OSError:
         pass
     log(f"push em fundo disparado para {sha7(local_sha)} (pid {proc.pid})")
@@ -6320,7 +6445,11 @@ def esperar_fila_e_revisar(refs: list[tuple], remote: str) -> int:
     if os.environ.get("REVISOR_TRAVA_SEGURA") == "1":
         # push interno do autopush: o pai já segura o lock; repegar daria deadlock
         return revisar_refs(refs, remote)
-    if lock_ocupado():
+    ref = (ref_da_trava([(i[0], i[3] if len(i) > 3 else None)
+                         for i in refs], toplevel())
+           if trava_por_branch() else None)
+    ocupado = lock_ocupado(ref) if ref is not None else lock_ocupado()
+    if ocupado:
         reprovado = next((item[0] for item in refs
                           if not esta_aprovado(item[0])
                           and not esta_inconclusivo(item[0])
@@ -6332,7 +6461,7 @@ def esperar_fila_e_revisar(refs: list[tuple], remote: str) -> int:
             return 1
         print("revisor: aguardando revisão em andamento...")
     inicio = time.monotonic()
-    with trava(TEMPO_ESPERA_PUSH) as consegui:
+    with trava_revisao(TEMPO_ESPERA_PUSH, ref) as consegui:
         esperou = time.monotonic() - inicio
         if consegui:
             if esperou > 30:
@@ -6484,12 +6613,14 @@ def revisar_com_trava(sha: str, corrigir: bool = True) -> int:
     return 0
 
 
-def revisar_inconclusivos(limite: int | None) -> int:
+def revisar_inconclusivos(limite: int | None,
+                          so_de: str | None = None) -> int:
     """Re-revisa os commits inconclusivos (lock já seguro), do mais antigo ao mais novo.
 
     Remove o marcador de quem já está aprovado ou fora de qualquer branch
     local; devolve quantos ficaram conclusivos. O limite conta só revisões
-    reais: limpar marcador velho não consome a vaga. Erro ao revisar um
+    reais: limpar marcador velho não consome a vaga. Com `so_de`, pula sem
+    contar os commits que não são ancestrais desse sha. Erro ao revisar um
     sha não derruba o laço — loga e manda o marcador para o fim da fila.
     Para no primeiro que continua inconclusivo (a cota do revisor ainda não
     voltou) ou quando há um push esperando: a fila não disputa a
@@ -6507,6 +6638,9 @@ def revisar_inconclusivos(limite: int | None) -> int:
         if limite is not None and revisados >= limite:
             break
         sha = arq.name
+        if (so_de and git(["merge-base", "--is-ancestor", sha, so_de]
+                          ).returncode != 0):
+            continue
         if esta_aprovado(sha) or not em_alguma_branch(sha):
             limpar_inconclusivo(sha)
             conclusivos += 1
@@ -7468,10 +7602,18 @@ def revisar_com_trava_ou_lote(sha: str) -> int:
 
 def cmd_revisar(sha_curto: str) -> int:
     """Subcomando revisar: revisa o commit (e seu lote) segurando o lock."""
-    with trava(None) as consegui:
+    ligada = trava_por_branch()
+    sha: str | None = None
+    if ligada:
+        sha = sha_completo(sha_curto)
+        ref = ref_da_trava([(sha, None)], toplevel())
+    else:
+        ref = None
+    with trava_revisao(None, ref) as consegui:
         if not consegui:
             return 1
-        sha = sha_completo(sha_curto)
+        if sha is None:
+            sha = sha_completo(sha_curto)
         if esta_aprovado(sha):
             return 0  # um lote anterior já cobriu este commit
         if push_esperando():
@@ -7489,7 +7631,10 @@ def cmd_revisar(sha_curto: str) -> int:
         codigo = revisar_com_trava_ou_lote(sha)
         # cota disponível: aproveitar para re-revisar 1 inconclusivo antigo
         if not esta_inconclusivo(sha) and not push_esperando():
-            revisar_inconclusivos(1)
+            if ref is not None:
+                revisar_inconclusivos(1, so_de=sha)
+            else:
+                revisar_inconclusivos(1)
         return codigo
 
 
@@ -7526,11 +7671,19 @@ def cmd_pendentes() -> int:
 
 def cmd_corrigir(sha_curto: str) -> int:
     """Subcomando corrigir: roda o fluxo de correção em primeiro plano."""
-    with trava(None) as consegui:
+    ligada = trava_por_branch()
+    sha: str | None = None
+    if ligada:
+        sha = sha_completo(sha_curto)
+        ref = ref_da_trava([(sha, None)], toplevel())
+    else:
+        ref = None
+    with trava_revisao(None, ref) as consegui:
         if not consegui:
             print("revisor: não consegui o lock do repositório", file=sys.stderr)
             return 1
-        sha = sha_completo(sha_curto)
+        if sha is None:
+            sha = sha_completo(sha_curto)
         if esta_aprovado(sha):
             print(f"revisor: {sha7(sha)} já está aprovado")
             return 0
@@ -7959,7 +8112,9 @@ def cmd_corrigir_push(sha_curto: str) -> int:
     topo = toplevel()
     try:
         espera = corrigir_espera_lock_s()
-        with trava(espera) as consegui:
+        ref = (local_ref if isinstance(local_ref, str)
+               and local_ref.startswith("refs/heads/") else None)
+        with trava_revisao(espera, ref) as consegui:
             if not consegui:
                 log(f"corrigir-push {sha7(sha)}: não consegui o lock "
                     f"em {espera / 60:g} min")
@@ -7979,7 +8134,13 @@ def cmd_corrigir_push(sha_curto: str) -> int:
                 pass
             antes = git_out(["rev-parse", local_ref], cwd=topo)
             rel = dados.get("relatorio") or relatorio_para_retomada(sha)
-            rc = fluxo_correcao(sha, rel, topo, lote=novos)
+            token = (_CORRECAO_POR_BRANCH.set(True)
+                     if trava_por_branch() and ref else None)
+            try:
+                rc = fluxo_correcao(sha, rel, topo, lote=novos)
+            finally:
+                if token is not None:
+                    _CORRECAO_POR_BRANCH.reset(token)
             depois = git_out(["rev-parse", local_ref], cwd=topo)
             if depois != antes and git(
                     ["merge-base", "--is-ancestor", sha, depois],
