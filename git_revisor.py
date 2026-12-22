@@ -4100,7 +4100,30 @@ def _reconferir_apos_espera(inicio: float,
     return reconferir()
 
 
-def _falha_ancestral(sha: str, topo: str) -> tuple[str | None, bool]:
+def _falha_rebaseada(sha_falha: str, sha: str, topo: str, base: str) -> bool:
+    """True se o commit que falhou saiu das branches e voltou em base..sha.
+
+    Rebase limpo troca o sha e mantém o conteúdo (`impressao_commit`): a
+    falha registrada no sha antigo continua valendo para o novo.
+    """
+    if em_alguma_branch(sha_falha):
+        return False
+    impressao = impressao_commit(sha_falha)
+    if impressao is None:
+        return False
+    p = git(["rev-list", f"{base}..{sha}"], cwd=topo)
+    return p.returncode == 0 and any(
+        (atual := impressao_commit(s)) is not None and atual[0] == impressao[0]
+        for s in p.stdout.split())
+
+
+def _falha_ancestral(sha: str, topo: str, base: str,
+                     so_herdados: bool = False) -> tuple[str | None, bool]:
+    """(sha da falha de suíte, se ela vale para `sha`).
+
+    Vale quando é de um ancestral ou, no push só com aprovação
+    reaproveitada, do mesmo commit antes do rebase (`_falha_rebaseada`).
+    """
     caminho_falha = base_dir() / "suite-falhou.json"
     dados_falha = _ler_json(caminho_falha)
     sha_falha = (dados_falha.get("sha")
@@ -4109,6 +4132,8 @@ def _falha_ancestral(sha: str, topo: str) -> tuple[str | None, bool]:
     ancestral = (isinstance(sha_falha, str)
                  and git(["merge-base", "--is-ancestor", sha_falha, sha],
                          cwd=topo).returncode == 0)
+    if so_herdados and sha_falha and not ancestral:
+        ancestral = _falha_rebaseada(sha_falha, sha, topo, base)
     return sha_falha, ancestral
 
 
@@ -4156,8 +4181,9 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
     (suíte completa em fundo) ignora a seleção. Se `suite-falhou.json`
     existe e a seleção está ligada, roda o completo — com os arquivos da
     falha somados aos do push (`_arquivos_com_falha`) — e, passando E a
-    falha sendo ancestral de `sha`, apaga a falha registrada; falha em
-    outra linha de histórico é ignorada (log) sem forçar o completo.
+    falha sendo ancestral de `sha` (ou, com `so_herdados`, do mesmo commit
+    antes do rebase), apaga a falha registrada; falha em outra linha de
+    histórico é ignorada (log) sem forçar o completo.
     `abortar` é repassado a `_executar_checks` (a suíte em fundo cede a
     vez a um push).
     """
@@ -4180,7 +4206,7 @@ def rodar_checks(sha: str, topo: str, base: str | None = None,
         extra["vaga_reservada"] = True
     falha_suite = False
     if selecionado and caminho_falha.exists():
-        sha_falha, ancestral = _falha_ancestral(sha, topo)
+        sha_falha, ancestral = _falha_ancestral(sha, topo, base, so_herdados)
         if ancestral:
             log(f"check final: suíte completa falhou em {sha7(sha_falha)}; "
                 "rodando completo até ficar verde")
@@ -5733,7 +5759,8 @@ def _precisa_vaga(sha: str, topo: str, base: str,
     selecionado = (check_final_selecionado(topo)
                    or envio_rapido_herdado(so_herdados, topo))
     registro = (base_dir() / "suite-falhou.json").exists()
-    falha = selecionado and registro and _falha_ancestral(sha, topo)[1]
+    falha = (selecionado and registro
+             and _falha_ancestral(sha, topo, base, so_herdados)[1])
     if not falha and _so_sem_check(base, sha, topo):
         return False
     # O cache do diff não cobre necessariamente os arquivos da falha.
@@ -5859,7 +5886,8 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
         risco, caminhos_alto = classificar_risco(base, local_sha)
         if risco == "baixo":
             ok_check, relatorio_check = rodar_checks(
-                local_sha, topo, base=base, reconferir=reconferir)
+                local_sha, topo, base=base, so_herdados=not novos_ia,
+                reconferir=reconferir)
             if not ok_check:
                 parado = _tratar_reconferencia(relatorio_check)
                 if parado is not None:
@@ -5873,7 +5901,8 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                 salvar_relatorio(sha, texto_regra)
                 limpar_inconclusivo(sha)
             print(f"revisor: push aprovado; {len(novos)} commit(s) aprovados por regra")
-            disparar_suite_fundo_se_preciso(novos, local_sha, topo, base)
+            disparar_suite_fundo_se_preciso(novos, local_sha, topo, base,
+                                            so_herdados=not novos_ia)
             try:
                 disparar_qa(novos, local_sha, topo, base, remote, remote_ref)
             except Exception as exc:
@@ -5922,7 +5951,8 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
                 salvar_relatorio(sha, texto_regra)
                 limpar_inconclusivo(sha)
             print(f"revisor: push aprovado; {len(novos)} commit(s) aprovados por regra")
-            disparar_suite_fundo_se_preciso(novos, local_sha, topo, base)
+            disparar_suite_fundo_se_preciso(novos, local_sha, topo, base,
+                                            so_herdados=not novos_ia)
             try:
                 disparar_qa(novos, local_sha, topo, base, remote, remote_ref)
             except Exception as exc:

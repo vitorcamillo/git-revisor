@@ -376,6 +376,67 @@ def test_intervalo_check_primeiro_herdado_passa_so_herdados(
     assert mod.esta_aprovado(rebaseado)
 
 
+@pytest.mark.parametrize("ordem", ["ia-primeiro", "check-primeiro"])
+def test_intervalo_baixo_risco_repassa_so_herdados(
+        repo: Path, monkeypatch: pytest.MonkeyPatch, ordem: str) -> None:
+    """Baixo risco: check e suíte em fundo sabem se o push é só herdado."""
+    _base, original, _z, rebaseado = _cenario_rebase(repo)
+    mod.marcar_aprovado(original, "regra", familia="regra")
+    _git(repo, "config", "revisor.ordem", ordem)
+    _mocks_intervalo(monkeypatch, ia=_proibido("revisar_diff"))
+    monkeypatch.setattr(mod, "classificar_risco", lambda *a, **k: ("baixo", []))
+    checks: list[object] = []
+    fundo: list[object] = []
+    monkeypatch.setattr(mod, "rodar_checks", lambda *a, **k: (
+        checks.append(k.get("so_herdados")) or (True, "")))
+    monkeypatch.setattr(mod, "disparar_suite_fundo_se_preciso",
+                        lambda *a, **k: fundo.append(k.get("so_herdados")))
+    assert mod.revisar_intervalo([rebaseado], rebaseado, str(repo), []) == 0
+    novo = _commit(repo, {"y.md": "novo\n"}, "docs: y")
+    assert mod.revisar_intervalo([novo], novo, str(repo), []) == 0
+    assert checks == [True, False]
+    assert fundo == [True, False]
+
+
+def test_falha_da_suite_segue_o_commit_rebaseado(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Falha no sha antigo vale para o herdado de mesmo conteúdo, até passar."""
+    base, original, z, rebaseado = _cenario_rebase(repo)
+    _git(repo, "config", "revisor.check", "@ ./run.sh")
+    registro = mod.base_dir() / "suite-falhou.json"
+    rotulos: list[str] = []
+
+    def _executar(_checks: object, _tmp: object, _timeout: object,
+                  _pulos: object, rotulo_log: str = "check",
+                  **_kw: object) -> tuple[bool, str]:
+        rotulos.append(rotulo_log)
+        return (len(rotulos) > 1, "")
+
+    monkeypatch.setattr(mod, "_executar_checks", _executar)
+    mod._gravar_suite_falhou(original, base, "suíte quebrou")
+    assert mod._falha_ancestral(rebaseado, str(repo), z) == (original, False)
+    assert mod._precisa_vaga(rebaseado, str(repo), z, so_herdados=True) is True
+    assert mod.rodar_checks(rebaseado, str(repo), base=z,
+                            so_herdados=True)[0] is False
+    assert registro.exists()
+    assert mod.rodar_checks(rebaseado, str(repo), base=z,
+                            so_herdados=True)[0] is True
+    assert rotulos == ["check", "check"] and not registro.exists()
+
+
+def test_falha_da_suite_nao_segue_outro_conteudo_nem_branch_viva(
+        repo: Path) -> None:
+    """Conteúdo diferente, commit sem impressão ou ainda em branch: não vale."""
+    base, original, z, rebaseado = _cenario_rebase(repo)
+    outro = _commit(repo, {"y.txt": "novo\n"}, "feat: y")
+    topo = str(repo)
+    assert mod._falha_rebaseada(original, rebaseado, topo, z) is True
+    assert mod._falha_rebaseada(original, outro, topo, rebaseado) is False
+    assert mod._falha_rebaseada("0" * 40, rebaseado, topo, z) is False
+    _git(repo, "branch", "antiga", original)
+    assert mod._falha_rebaseada(original, rebaseado, topo, z) is False
+
+
 RELATORIO_REPROVADO = "- [ALTA] x.txt:1 — defeito\nVEREDITO: REPROVADO"
 
 
