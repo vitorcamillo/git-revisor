@@ -18,6 +18,9 @@ def cache_isolado(tmp_path, monkeypatch, request):
     # Sem tela: nenhum teste (nem subprocesso) dispara notify-send real.
     monkeypatch.delenv("DISPLAY", raising=False)
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    # A guarda de escopo do worker segue links de ~/.local/bin. Evite
+    # calcular hashes de repositórios reais da máquina durante os testes.
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))  # lock de checks real fica fora
     # ordem.json real da máquina (painel Harness) mudaria a cadeia de correção
