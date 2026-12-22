@@ -6422,7 +6422,13 @@ def hook_pre_push(remote: str, _url: str, entrada: str) -> int:
 
 
 def esperar_fila_e_revisar(refs: list[tuple], remote: str) -> int:
-    """Espera a trava de revisão e reagenda o push se o prazo esgotar."""
+    """Espera a trava de revisão; no limite, revisa sem ela ou reagenda.
+
+    Com `revisor.travaPorBranch` desligada, a trava é de todas as branches e
+    o push revisa os pendentes sem ela (fail-closed: no pior caso um commit é
+    revisado duas vezes). Com a chave ligada, ou se a própria branch ainda
+    está em revisão no modo por branch, o push é reagendado.
+    """
     if os.environ.get("REVISOR_TRAVA_SEGURA") == "1":
         # push interno do autopush: o pai já segura o lock; repegar daria deadlock
         return revisar_refs(refs, remote)
@@ -6454,8 +6460,18 @@ def esperar_fila_e_revisar(refs: list[tuple], remote: str) -> int:
         codigo, refs = _reconferir_refs_push(refs, remote)
         if codigo is not None:
             return codigo
-    log("pre-push: esgotada a espera pela trava de revisão")
     topo = toplevel()
+    if not trava_por_branch() and not any(
+            _trava_presa(arquivo_trava_branch(chave), fcntl.LOCK_EX)
+            for i in refs
+            if (chave := ref_da_trava([(i[0], i[3] if len(i) > 3 else None)],
+                                      topo))):
+        log("pre-push: revisão em andamento passou do limite; "
+            "revisando sem o lock")
+        print("revisor: revisão em andamento demorou demais; "
+              "revisando os pendentes deste push agora")
+        return revisar_refs(refs, remote)
+    log("pre-push: esgotada a espera pela trava de revisão")
     print(MARCADOR_PUSH_SEGURADO)
     agendados: set[str] = set()
     for item in refs:

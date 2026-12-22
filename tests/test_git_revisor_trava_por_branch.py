@@ -253,6 +253,26 @@ def test_push_reagenda_sem_revisar_quando_trava_presa(
     assert pedidos == [(sha, "origin", ref, ref, str(repo))]
 
 
+def test_chave_desligada_outra_branch_presa_revisa_sem_lock(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Chave desligada: revisão de outra branch no modo novo não reagenda."""
+    sha = _commit(repo, {"a.txt": "a\n"}, "base")
+    chamadas: list[object] = []
+    monkeypatch.setattr(mod, "TEMPO_ESPERA_PUSH", 0.3)
+    monkeypatch.setattr(mod, "revisar_refs",
+                        lambda refs, _remote: chamadas.append(refs) or 0)
+    monkeypatch.setattr(mod, "disparar_retentar_push",
+                        lambda *_: pytest.fail("reagendou"))
+    _ligar_trava_por_branch(repo)
+    ref = "refs/heads/main"
+    with mod.trava_revisao(0, "refs/heads/outra") as presa:
+        assert presa is True
+        _git(repo, "config", "revisor.travaPorBranch", "false")
+        refs = [(sha, mod.VAZIO_SHA, ref, ref)]
+        assert mod.esperar_fila_e_revisar(refs, "origin") == 0
+    assert chamadas == [refs]
+
+
 def test_cmd_revisar_com_chave_nao_revisa_inconclusivo_de_outra_branch(
         repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Inconclusivo de outra branch é pulado sem contar em cmd_revisar."""

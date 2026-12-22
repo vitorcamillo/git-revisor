@@ -1239,10 +1239,25 @@ def test_lote_ignora_reprovado_em_correcao(repo, monkeypatch, tmp_path):
 
 # ------------------------------------- push não desiste e fila não segura (itens 3 e 4)
 
+def test_pre_push_nao_desiste_do_lock(repo, monkeypatch):
+    """Lock ocupado além do prazo: revisa sem o lock em vez de bloquear o push."""
+    monkeypatch.setenv("STUB_VEREDITO", "APROVADO")
+    monkeypatch.setattr(gr, "TEMPO_ESPERA_PUSH", 0.5)
+    sha = commit_arquivo(repo, "a.txt", "1\n", "um")
+    pasta_lock = repo / ".git" / "revisor"
+    pasta_lock.mkdir(parents=True, exist_ok=True)
+    with (pasta_lock / "lock").open("w") as segura:
+        fcntl.flock(segura, fcntl.LOCK_EX)
+        assert pre_push(repo, monkeypatch, sha) == 0
+    assert sha in marcadores(repo)
+
+
 def test_pre_push_reagenda_ao_esgotar_espera_do_lock(repo, monkeypatch):
     pedidos = []
     monkeypatch.setattr(gr, "disparar_retentar_push",
                         lambda *args: pedidos.append(args) or True)
+    subprocess.run(["git", "config", "revisor.travaPorBranch", "true"],
+                   cwd=repo, check=True)
     monkeypatch.setattr(gr, "TEMPO_ESPERA_PUSH", 0.5)
     sha = commit_arquivo(repo, "a.txt", "1\n", "um")
     pasta_lock = repo / ".git" / "revisor"
