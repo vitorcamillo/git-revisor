@@ -1281,32 +1281,28 @@ def _baixar_prioridade() -> None:
         pass
 
 
-def _trava_presa(caminho: Path, modo: int) -> bool:
-    """True se `caminho` está preso em flock incompatível com `modo` (sonda NB)."""
+def _trava_presa(caminho: Path, modo: int) -> bool | None:
+    """True se presa, False se livre e None se a sondagem falhou."""
     try:
         caminho.parent.mkdir(parents=True, exist_ok=True)
-        arq = caminho.open("w")
+        with caminho.open("w") as arq:
+            try:
+                fcntl.flock(arq, modo | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(arq, fcntl.LOCK_UN)
+            return False
     except (OSError, RuntimeError):
-        return False
-    try:
-        fcntl.flock(arq, modo | fcntl.LOCK_NB)
-        fcntl.flock(arq, fcntl.LOCK_UN)
-        return False
-    except BlockingIOError:
-        return True
-    except OSError:
-        return False
-    finally:
-        arq.close()
+        return None
 
 
 def lock_ocupado(ref: str | None = None) -> bool:
     """True se o lock do revisor (ou a trava por branch `ref`) está preso."""
     try:
         if ref is not None and trava_por_branch():
-            return (_trava_presa(arquivo_trava_branch(ref), fcntl.LOCK_EX)
-                    or _trava_presa(base_dir() / "lock", fcntl.LOCK_SH))
-        return _trava_presa(base_dir() / "lock", fcntl.LOCK_EX)
+            return (_trava_presa(arquivo_trava_branch(ref), fcntl.LOCK_EX) is True
+                    or _trava_presa(base_dir() / "lock", fcntl.LOCK_SH) is True)
+        return _trava_presa(base_dir() / "lock", fcntl.LOCK_EX) is True
     except (OSError, RuntimeError):
         return False
 
@@ -6461,8 +6457,8 @@ def esperar_fila_e_revisar(refs: list[tuple], remote: str) -> int:
         if codigo is not None:
             return codigo
     topo = toplevel()
-    if not trava_por_branch() and not any(
-            _trava_presa(arquivo_trava_branch(chave), fcntl.LOCK_EX)
+    if not trava_por_branch() and all(
+            _trava_presa(arquivo_trava_branch(chave), fcntl.LOCK_EX) is False
             for i in refs
             if (chave := ref_da_trava([(i[0], i[3] if len(i) > 3 else None)],
                                       topo))):

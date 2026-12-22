@@ -10,6 +10,7 @@ import importlib.util
 import json
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -250,6 +251,35 @@ def test_push_reagenda_sem_revisar_quando_trava_presa(
         _git(repo, "config", "revisor.travaPorBranch", str(depois).lower())
         refs = [(sha, mod.VAZIO_SHA, ref, ref)]
         assert mod.esperar_fila_e_revisar(refs, "origin") == 1
+    assert pedidos == [(sha, "origin", ref, ref, str(repo))]
+
+
+@pytest.mark.parametrize("falha", ["open", "flock"])
+def test_chave_desligada_reagenda_se_sondagem_falha(
+        repo: Path, monkeypatch: pytest.MonkeyPatch, falha: str) -> None:
+    sha = _commit(repo, {"a.txt": "a\n"}, "base")
+    ref = "refs/heads/main"
+    pedidos = []
+    monkeypatch.setattr(mod, "lock_ocupado", lambda: True)
+    monkeypatch.setattr(mod, "trava_revisao", lambda *_: nullcontext(False))
+    monkeypatch.setattr(mod, "revisar_refs", lambda *_: pytest.fail("sem trava"))
+    monkeypatch.setattr(mod, "disparar_retentar_push",
+                        lambda *args: pedidos.append(args) or True)
+    alvo = mod.arquivo_trava_branch(ref)
+    original = mod._trava_presa
+
+    def falhar(*args):
+        raise OSError("falha na sondagem")
+
+    def sondar(caminho, modo):
+        assert caminho == alvo
+        with monkeypatch.context() as patch:
+            patch.setattr(Path if falha == "open" else mod.fcntl, falha, falhar)
+            return original(caminho, modo)
+
+    monkeypatch.setattr(mod, "_trava_presa", sondar)
+    refs = [(sha, mod.VAZIO_SHA, ref, ref)]
+    assert mod.esperar_fila_e_revisar(refs, "origin") == 1
     assert pedidos == [(sha, "origin", ref, ref, str(repo))]
 
 
