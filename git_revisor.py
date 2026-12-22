@@ -967,32 +967,18 @@ def arquivo_trava_branch(ref: str) -> Path:
 
 
 def ref_da_trava(itens: list[tuple[str, str | None]], topo: str) -> str | None:
-    """Chave da trava por branch dos itens (local_sha, local_ref); None se não única.
-
-    A chave de cada item é `local_ref` quando é `refs/heads/`; senão a branch
-    atual de `topo` (`git symbolic-ref -q HEAD`) se `local_sha` é ancestral de
-    HEAD; senão `commit:<local_sha>`. Devolve a chave se todos os itens forem
-    iguais; lista vazia ou chaves diferentes usam a trava do repositório
-    inteiro (None).
-    """
-    if not itens:
+    """Usa a trava do repositório salvo quando há exatamente uma ref."""
+    if len(itens) != 1:
         return None
-    chaves: list[str] = []
-    for local_sha, local_ref in itens:
-        if isinstance(local_ref, str) and local_ref.startswith("refs/heads/"):
-            chave = local_ref
-        else:
-            atual = git(["symbolic-ref", "-q", "HEAD"], cwd=topo)
-            branch = atual.stdout.strip() if atual.returncode == 0 else ""
-            if (branch
-                    and git(["merge-base", "--is-ancestor", local_sha, "HEAD"],
-                            cwd=topo).returncode == 0):
-                chave = branch
-            else:
-                chave = f"commit:{local_sha}"
-        chaves.append(chave)
-    primeira = chaves[0]
-    return primeira if all(c == primeira for c in chaves) else None
+    local_sha, local_ref = itens[0]
+    if isinstance(local_ref, str) and local_ref.startswith("refs/heads/"):
+        return local_ref
+    atual = git(["symbolic-ref", "-q", "HEAD"], cwd=topo)
+    branch = atual.stdout.strip() if atual.returncode == 0 else ""
+    if (branch and git(["merge-base", "--is-ancestor", local_sha, "HEAD"],
+                       cwd=topo).returncode == 0):
+        return branch
+    return f"commit:{local_sha}"
 
 
 @contextmanager
@@ -4140,12 +4126,14 @@ def _apagar_suite_falhou(sha: str | None = None) -> None:
     uma falha gravada depois por outro).
     """
     caminho = base_dir() / "suite-falhou.json"
-    if sha is not None:
-        dados = _ler_json(caminho)
-        if not isinstance(dados, dict) or dados.get("sha") != sha:
-            return
     try:
-        caminho.unlink(missing_ok=True)
+        with (caminho.parent / "suite-falhou.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if sha is not None:
+                dados = _ler_json(caminho)
+                if not isinstance(dados, dict) or dados.get("sha") != sha:
+                    return
+            caminho.unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -4163,8 +4151,10 @@ def _gravar_suite_falhou(sha: str, base: str, relatorio: str) -> None:
         dados = {"sha": sha, "base": base,
                  "relatorio": relatorio[:MAX_RELATORIO],
                  "quando": agora_iso()}
-        _gravar_atomico(pasta / "suite-falhou.json",
-                        json.dumps(dados, ensure_ascii=False) + "\n")
+        with (pasta / "suite-falhou.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _gravar_atomico(pasta / "suite-falhou.json",
+                            json.dumps(dados, ensure_ascii=False) + "\n")
     except (OSError, RuntimeError) as exc:
         log(f"suite-falhou não gravado: {exc}")
 
@@ -4210,10 +4200,7 @@ def _apagar_falha_ancestral(sha: str, topo: str) -> None:
         return
     if git(["merge-base", "--is-ancestor", dados["sha"], sha],
            cwd=topo).returncode == 0:
-        try:
-            caminho.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _apagar_suite_falhou(dados["sha"])
 
 
 def _reconferir_apos_espera(inicio: float,
@@ -6435,13 +6422,7 @@ def hook_pre_push(remote: str, _url: str, entrada: str) -> int:
 
 
 def esperar_fila_e_revisar(refs: list[tuple], remote: str) -> int:
-    """Espera a fila de revisão soltar o lock; no limite, revisa sem o lock.
-
-    Com o aviso de push esperando ativo, quem está com o lock adia a própria
-    revisão de segundo plano (ver cmd_revisar). Se mesmo assim a fila não
-    drenar no prazo, o push revisa os pendentes sem o lock: continua
-    fail-closed, no pior caso um commit é revisado duas vezes.
-    """
+    """Espera a trava de revisão e reagenda o push se o prazo esgotar."""
     if os.environ.get("REVISOR_TRAVA_SEGURA") == "1":
         # push interno do autopush: o pai já segura o lock; repegar daria deadlock
         return revisar_refs(refs, remote)
@@ -6473,10 +6454,24 @@ def esperar_fila_e_revisar(refs: list[tuple], remote: str) -> int:
         codigo, refs = _reconferir_refs_push(refs, remote)
         if codigo is not None:
             return codigo
-    log("pre-push: revisão em andamento passou do limite; revisando sem o lock")
-    print("revisor: revisão em andamento demorou demais; "
-          "revisando os pendentes deste push agora")
-    return revisar_refs(refs, remote)
+    log("pre-push: esgotada a espera pela trava de revisão")
+    topo = toplevel()
+    print(MARCADOR_PUSH_SEGURADO)
+    agendados: set[str] = set()
+    for item in refs:
+        sha = item[0]
+        destino = item[2] if len(item) > 2 else None
+        origem = item[3] if len(item) > 3 else None
+        ref_ok = resolver_ref_local(origem, sha, topo) or sha
+        # O pedido de retentativa é único por SHA.
+        if (remote and destino and sha not in agendados
+                and disparar_retentar_push(sha, remote, destino, ref_ok, topo)):
+            agendados.add(sha)
+            print(f"{MARCADOR_RETENTATIVA_AGENDADA} para {destino}")
+        else:
+            print(f"Retentativa não agendada para {destino or sha}; "
+                  "rode git push de novo.")
+    return 1
 
 
 # ------------------------------------------------------- fluxo de revisão/correção

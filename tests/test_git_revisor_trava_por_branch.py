@@ -174,6 +174,8 @@ def test_ref_da_trava(repo: Path) -> None:
     assert mod.ref_da_trava(
         [(base, "refs/heads/main"), (base, "refs/heads/outra")],
         str(repo)) is None
+    assert mod.ref_da_trava(
+        [(base, "refs/heads/main"), (base, "HEAD")], str(repo)) is None
     assert mod.ref_da_trava([], str(repo)) is None
 
 
@@ -231,24 +233,24 @@ def test_esperar_fila_e_revisar_outra_branch_presa_nao_espera(
     assert "aguardando revisão em andamento" not in capsys.readouterr().out
 
 
-def test_esperar_fila_e_revisar_mesma_branch_presa_revisa_sem_lock(
-        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mesma branch presa esgota TEMPO_ESPERA_PUSH e registra revisão sem lock."""
-    _ligar_trava_por_branch(repo)
+@pytest.mark.parametrize("antes,depois", [(True, True), (True, False), (False, True)])
+def test_push_reagenda_sem_revisar_quando_trava_presa(
+        repo: Path, monkeypatch: pytest.MonkeyPatch, antes: bool, depois: bool) -> None:
+    if antes:
+        _ligar_trava_por_branch(repo)
     sha = _commit(repo, {"a.txt": "a\n"}, "base")
-    chamadas: list[object] = []
-    logs: list[str] = []
+    pedidos = []
     monkeypatch.setattr(mod, "TEMPO_ESPERA_PUSH", 0.3)
-    monkeypatch.setattr(
-        mod, "revisar_refs",
-        lambda refs, remote: chamadas.append((refs, remote)) or 0)
-    monkeypatch.setattr(mod, "log", lambda msg: logs.append(msg))
-    refs = [(sha, mod.VAZIO_SHA, "refs/heads/main", "refs/heads/main")]
-    with mod.trava_revisao(None, "refs/heads/main") as presa:
-        assert presa is True
-        assert mod.esperar_fila_e_revisar(refs, "origin") == 0
-    assert chamadas == [(refs, "origin")]
-    assert any("revisando sem o lock" in msg for msg in logs)
+    monkeypatch.setattr(mod, "revisar_refs", lambda *_: pytest.fail("sem trava"))
+    monkeypatch.setattr(mod, "disparar_retentar_push",
+                        lambda *args: pedidos.append(args) or True)
+    ref = "refs/heads/main"
+    with mod.trava_revisao(None, ref) as presa:
+        assert presa
+        _git(repo, "config", "revisor.travaPorBranch", str(depois).lower())
+        refs = [(sha, mod.VAZIO_SHA, ref, ref)]
+        assert mod.esperar_fila_e_revisar(refs, "origin") == 1
+    assert pedidos == [(sha, "origin", ref, ref, str(repo))]
 
 
 def test_cmd_revisar_com_chave_nao_revisa_inconclusivo_de_outra_branch(
@@ -326,6 +328,33 @@ def test_espera_restante_vale_para_a_trava_do_repositorio(repo: Path) -> None:
             assert ok is True
     finally:
         solta.join()
+
+
+def test_gravacao_espera_entre_leitura_e_remocao_da_falha(
+        repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mod._gravar_suite_falhou("a", "", "antiga")
+    caminho = mod.base_dir() / "suite-falhou.json"
+    ler = mod._ler_json
+    gravou = threading.Event()
+
+    def gravar():
+        mod._gravar_suite_falhou("b", "", "nova")
+        gravou.set()
+
+    escritor = threading.Thread(target=gravar)
+
+    def ler_e_intercalar(arquivo):
+        dados = ler(arquivo)
+        if arquivo == caminho:
+            escritor.start()
+            assert not gravou.wait(0.2)
+        return dados
+
+    monkeypatch.setattr(mod, "_ler_json", ler_e_intercalar)
+    mod._apagar_suite_falhou("a")
+    escritor.join(timeout=5)
+    assert gravou.is_set()
+    assert ler(caminho)["sha"] == "b"
 
 
 def test_suite_verde_nao_apaga_falha_gravada_por_outra_branch(

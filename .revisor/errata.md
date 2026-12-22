@@ -1,0 +1,1 @@
+- 5f86429: Com trava por branch, a correção em segundo plano também amplia a espera por checks para o maior valor entre TEMPO_ESPERA_CHECK e corrigir_espera_lock_s().
