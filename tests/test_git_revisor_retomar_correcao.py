@@ -161,19 +161,21 @@ def test_pid_morto_redispara_no_worktree_da_branch(
             "(1/3)") in log
 
 
-def test_pid_morto_sem_worktree_usa_pasta_principal(
+def test_sem_worktree_preserva_pedido_mesmo_sha_em_outra_branch(
         repo, monkeypatch, popen_falso):
     sha = _head(repo)
     monkeypatch.setattr(mod, "_ler_cmdline", _cmdline(None))
-    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "--detach"],
-                   check=True)
-    _escrever(_base(novos=[sha], pid=111), sha)
+    subprocess.run(["git", "checkout", "-q", "-b", "outra"], check=True)
+    arq = _escrever(_base(novos=[sha]), sha)
+    antes = arq.read_bytes()
 
+    assert mod.retomar_correcoes_orfas(str(repo)) == 0
+    assert popen_falso == []
+    assert arq.read_bytes() == antes
+
+    subprocess.run(["git", "checkout", "-q", "main"], check=True)
     assert mod.retomar_correcoes_orfas(str(repo)) == 1
-
     assert len(popen_falso) == 1
-    _, kwargs = popen_falso[0]
-    assert Path(kwargs["cwd"]).resolve() == repo.resolve()
 
 
 # ---------------------------------------------------------------- critério 2
@@ -334,6 +336,30 @@ def test_cmd_corrigir_push_preserva_so_systemexit_143(
         assert not arq.exists()
 
 
+@pytest.mark.parametrize("novo", [True, False])
+def test_pai_morre_antes_de_gravar_pid(repo, monkeypatch, popen_falso, novo):
+    sha = _head(repo)
+    dados = _base(novos=[sha], pid=os.getpid() + 1)
+    arq = _escrever(dados, sha)
+    gravar = mod._gravar_pedido
+
+    def interromper(caminho, pedido):
+        if "pid" in pedido:
+            raise SystemExit(143)
+        gravar(caminho, pedido)
+
+    monkeypatch.setattr(mod, "_gravar_pedido", interromper)
+    monkeypatch.setattr(mod, "fluxo_correcao",
+                        lambda *a, **k: pytest.fail("filho sem PID"))
+    del dados["pid"]
+    with pytest.raises(SystemExit):
+        mod._disparar_correcao_sob_lock(sha, dados, str(repo), novo=novo)
+    assert len(popen_falso) == 1
+    antes = arq.read_bytes()
+    assert mod.cmd_corrigir_push(sha) == 1
+    assert arq.read_bytes() == antes
+
+
 def test_cmd_corrigir_push_sem_pasta_nao_cria(repo):
     sha = _head(repo)
     assert not _pasta().exists()
@@ -407,6 +433,26 @@ def test_remoto_andou_avisa_rebase_e_apaga(
     assert "refs/heads/main" in msg
     assert "faça rebase" in msg
     assert not arq.exists()
+
+
+def test_clone_raso_divergente_preserva_pedido(
+        repo, tmp_path, monkeypatch, popen_falso, avisos):
+    _commit(repo, "base")
+    raso = tmp_path / "raso"
+    subprocess.run(["git", "clone", "-q", "--depth=1", repo.as_uri(), str(raso)],
+                   check=True)
+    _commit(repo, "remoto")
+    _commit(raso, "local")
+    monkeypatch.chdir(raso)
+    monkeypatch.setattr(mod, "_ler_cmdline", _cmdline(None))
+    sha = _head(raso)
+    arq = _escrever(_base(novos=[sha]), sha)
+    antes = arq.read_bytes()
+
+    assert mod.ancestral(_head(repo), sha, str(raso)) is None
+    assert mod.retomar_correcoes_orfas(str(raso)) == 0
+    assert popen_falso == [] and avisos == []
+    assert arq.read_bytes() == antes
 
 
 def test_clone_raso_com_ponta_ausente_nao_descarta(repo, monkeypatch):

@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import threading
 import time
 from contextlib import nullcontext
@@ -72,7 +73,7 @@ def _pedido_corrigir_push(repo: Path, sha: str) -> Path:
     pasta.mkdir(parents=True, exist_ok=True)
     caminho = pasta / f"{sha}.json"
     caminho.write_text(json.dumps({
-        "novos": [sha], "remote": "origin",
+        "pid": os.getpid(), "novos": [sha], "remote": "origin",
         "remote_ref": "refs/heads/main", "local_ref": "refs/heads/main",
         "relatorio": "relatorio",
     }), encoding="utf-8")

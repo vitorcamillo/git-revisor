@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -51,7 +52,7 @@ def _escrever_pedido(repo: Path, sha: str) -> Path:
     """Grava o pedido de correção em fundo que cmd_corrigir_push consome."""
     pasta = mod.base_dir() / "push-fundo"
     pasta.mkdir(parents=True, exist_ok=True)
-    dados = {"novos": [sha], "remote": "origin",
+    dados = {"pid": os.getpid(), "novos": [sha], "remote": "origin",
              "remote_ref": "refs/heads/main", "local_ref": "refs/heads/main"}
     caminho = pasta / f"{sha}.json"
     caminho.write_text(json.dumps(dados) + "\n", encoding="utf-8")

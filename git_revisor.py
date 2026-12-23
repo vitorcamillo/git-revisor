@@ -5435,11 +5435,8 @@ def pasta_principal(topo: str) -> str:
     return str(comum.parent)
 
 
-def _pasta_da_branch(local_ref: str, topo: str) -> str:
-    """Worktree que está com `local_ref` e existe em disco; senão principal.
-
-    `integrar_correcao` só aplica no worktree que está com a branch.
-    """
+def _pasta_da_branch(local_ref: str, topo: str) -> str | None:
+    """Worktree existente com `local_ref`, se houver."""
     p = git(["worktree", "list", "--porcelain"], cwd=topo)
     if p.returncode == 0:
         atual: str | None = None
@@ -5450,7 +5447,7 @@ def _pasta_da_branch(local_ref: str, topo: str) -> str:
                 if (linha[len("branch "):].strip() == local_ref
                         and os.path.isdir(atual)):
                     return atual
-    return pasta_principal(topo)
+    return None
 
 
 def correcao_push_fundo() -> bool:
@@ -5924,8 +5921,13 @@ def _retomar_correcoes_orfas(topo: str) -> int:
                     arq.unlink(missing_ok=True)
                     continue
                 vale = push_ainda_vale(sha, remote, remote_ref, topo)
-                if vale == "vale" and _remoto_desconhecido(topo):
-                    vale = "obsoleto"
+                if vale == "vale":
+                    remoto_sha = _ULTIMO_REMOTO_SHA.get()
+                    if _remoto_desconhecido(topo):
+                        vale = "obsoleto"
+                    elif remoto_sha and ancestral(remoto_sha, sha, topo) is not True:
+                        # Em clone raso pode faltar a ponta remota.
+                        continue
                 if vale == "ja_no_remoto":
                     log(f"corrigir-push {sha7(sha)}: já está no remoto; "
                         "pedido apagado")
@@ -5956,11 +5958,13 @@ def _retomar_correcoes_orfas(topo: str) -> int:
                         "retomadas; pedido apagado")
                     arq.unlink(missing_ok=True)
                     continue
+                worktree = _pasta_da_branch(local_ref, topo)
+                if not worktree:
+                    continue
                 dados_novos = {k: v for k, v in dados.items() if k != "pid"}
                 dados_novos["retomadas"] = n + 1
                 if _disparar_correcao_sob_lock(
-                        sha, dados_novos,
-                        _pasta_da_branch(local_ref, topo), novo=False):
+                        sha, dados_novos, worktree, novo=False):
                     log(f"corrigir-push {sha7(sha)}: retomado após processo "
                         f"morto ({n + 1}/{RETOMADAS_MAX})")
                     retomados += 1
@@ -8339,6 +8343,9 @@ def cmd_corrigir_push(sha_curto: str) -> int:
         with (pasta / ".retomada.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             dados = _ler_json(caminho)
+            if dados and dados.get("pid") != os.getpid():
+                log(f"corrigir-push: PID não confirmado para {sha7(sha)}")
+                return 1
     except OSError as exc:
         log(f"corrigir-push: falha ao ler o pedido {sha7(sha)}: {exc}")
         return 1

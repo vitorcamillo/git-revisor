@@ -2068,6 +2068,7 @@ def test_cmd_corrigir_push_envia_e_apaga_json(repo, monkeypatch, tmp_path):
     caminho.write_text(json.dumps({"novos": [sha], "remote": "origin",
                                    "remote_ref": remote_ref,
                                    "local_ref": remote_ref,
+                                   "pid": os.getpid(),
                                    "quando": gr.agora_iso()}), encoding="utf-8")
 
     def falso_fluxo(sha2, rel, topo, lote=None):
@@ -2128,6 +2129,7 @@ def test_cmd_corrigir_push_empurra_local_ref(repo, monkeypatch, tmp_path):
     caminho.write_text(json.dumps({"novos": [sha], "remote": "origin",
                                    "remote_ref": local_ref,
                                    "local_ref": local_ref,
+                                   "pid": os.getpid(),
                                    "quando": gr.agora_iso()}), encoding="utf-8")
 
     def falso_fluxo(sha2, rel, topo, lote=None):
