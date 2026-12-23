@@ -81,6 +81,7 @@ Todos os comandos usam a forma `git revisor <subcomando>`, resolvida pelo execut
 | `corrigir <sha>` | Executa o fluxo de correção do worker em primeiro plano. |
 | `corrigir-push <sha>` | Executa a correção de um push em segundo plano. |
 | `retentar-push <sha>` | Aguarda a máquina liberar e reenvia um push segurado por infra ou lock. |
+| `retomar [--todos]` | Retoma retentativas de push e correções em segundo plano cujo processo morreu (reinício, travamento): até 3 vezes; correção só com menos de 24 h, branch no mesmo commit e remoto parado. `--todos` cobre todos os repositórios conhecidos. |
 | `suite-completa <sha>` | Roda a suíte completa da árvore em segundo plano. |
 | `qa <sha>` | Roda o QA cliente de um sha já empurrado. |
 | `pendentes` | Re-revisa os commits que ficaram inconclusivos. |

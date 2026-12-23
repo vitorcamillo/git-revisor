@@ -503,6 +503,9 @@ PREFIXO_REF_RETENTAR = "refs/revisor/retentar/"
 # retomadas automáticas de uma retentativa órfã (processo morreu sem apagar o
 # pedido) antes de desistir e avisar que o push segue segurado
 RETOMADAS_MAX = 3
+# idade máxima de um pedido de correção em fundo órfão: existem dezenas de
+# pedidos antigos em disco (não podem ser ressuscitados)
+CORRECAO_ORFA_MAX_S = 24 * 3600
 # pedido sem pid com `quando` mais recente que isso pode estar entre a gravação
 # e o Popen: não é órfão ainda
 ORFAO_SEM_PID_S = 300
@@ -5432,6 +5435,24 @@ def pasta_principal(topo: str) -> str:
     return str(comum.parent)
 
 
+def _pasta_da_branch(local_ref: str, topo: str) -> str:
+    """Worktree que está com `local_ref` e existe em disco; senão principal.
+
+    `integrar_correcao` só aplica no worktree que está com a branch.
+    """
+    p = git(["worktree", "list", "--porcelain"], cwd=topo)
+    if p.returncode == 0:
+        atual: str | None = None
+        for linha in p.stdout.splitlines():
+            if linha.startswith("worktree "):
+                atual = linha[len("worktree "):].strip()
+            elif linha.startswith("branch ") and atual:
+                if (linha[len("branch "):].strip() == local_ref
+                        and os.path.isdir(atual)):
+                    return atual
+    return pasta_principal(topo)
+
+
 def correcao_push_fundo() -> bool:
     """True se a correção do push roda em segundo plano (padrão)."""
     return cfg("correcaoPush", "fundo").strip().lower() != "frente"
@@ -5474,63 +5495,33 @@ def disparar_correcao_push(novos: list[str], local_sha: str, remote: str,
 
     Grava o pedido em push-fundo/<local_sha>.json e dispara
     `corrigir-push <local_sha>` desacoplado. Se já houver pedido com
-    processo vivo, não dispara de novo.
+    processo vivo, não dispara de novo. O lock de retomada fica preso da
+    leitura do pedido até a gravação do PID.
     """
+    falha = ("revisor: não consegui iniciar a correção em segundo plano; "
+             "rode git push de novo")
     pasta = base_dir() / "push-fundo"
-    pasta.mkdir(parents=True, exist_ok=True)
-    caminho = pasta / f"{local_sha}.json"
-    dados_exist = _ler_json(caminho)
-    if dados_exist:
-        pid = dados_exist.get("pid")
-        if isinstance(pid, int) and pid > 0:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                print(f"revisor: correção de {sha7(local_sha)} já está em andamento; "
-                      "aguarde (git revisor status)")
+    try:
+        pasta.mkdir(parents=True, exist_ok=True)
+        with (pasta / ".retomada.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            caminho = pasta / f"{local_sha}.json"
+            dados_exist = _ler_json(caminho)
+            if dados_exist:
+                pid = dados_exist.get("pid")
+                if _pid_retentar_vivo(pid, local_sha, "corrigir-push"):
+                    print(f"revisor: correção de {sha7(local_sha)} já está em andamento; "
+                          "aguarde (git revisor status)")
+                    return 1
+            dados = {"novos": novos, "remote": remote, "remote_ref": remote_ref,
+                     "local_ref": local_ref, "quando": agora_iso()}
+            if not _disparar_correcao_sob_lock(local_sha, dados, topo, True):
+                print(falha)
                 return 1
-            except OSError:
-                pass
-            else:
-                print(f"revisor: correção de {sha7(local_sha)} já está em andamento; "
-                      "aguarde (git revisor status)")
-                return 1
-    dados = {"novos": novos, "remote": remote, "remote_ref": remote_ref,
-             "local_ref": local_ref, "quando": agora_iso()}
-    try:
-        _gravar_atomico(caminho,
-                        json.dumps(dados, ensure_ascii=False) + "\n")
     except OSError as exc:
-        log(f"push em fundo: não consegui gravar {caminho}: {exc}")
+        log(f"push em fundo: falha ao agendar: {exc}")
+        print(falha)
         return 1
-    try:
-        arq_log = (base_dir() / "log.txt").open("a", encoding="utf-8")
-    except OSError as exc:
-        log(f"push em fundo: não consegui abrir o log: {exc}")
-        return 1
-    try:
-        proc = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()),
-             "corrigir-push", local_sha],
-            start_new_session=True, stdin=subprocess.DEVNULL,
-            stdout=arq_log, stderr=arq_log, cwd=topo)
-    except OSError as exc:
-        log(f"push em fundo: não consegui disparar corrigir-push: {exc}")
-        return 1
-    finally:
-        try:
-            arq_log.close()
-        except OSError:
-            pass
-    try:
-        dados["pid"] = proc.pid
-        _gravar_atomico(caminho,
-                        json.dumps(dados, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
-    log(f"push em fundo disparado para {sha7(local_sha)} (pid {proc.pid})")
     print("revisor: lote reprovado; correção rodando em segundo plano. "
           "Quando aprovada, será aplicada e enviada sozinha "
           "(git revisor status). Este push foi cancelado para não enviar "
@@ -5538,6 +5529,78 @@ def disparar_correcao_push(novos: list[str], local_sha: str, remote: str,
           "push; se a correção em fundo falhar, corrija os achados de "
           ".git/revisor/relatorios/ e faça o push de novo.")
     return 1
+
+
+def _registrar_origem_retomada(principal: str) -> None:
+    """Registra o repositório para o `retomar --todos` encontrá-lo."""
+    try:
+        cache = pasta_cache_repo(retomada=True)
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "origem").write_text(principal, encoding="utf-8")
+    except OSError as exc:
+        log(f"retomar: não consegui registrar a origem: {exc}")
+
+
+def _disparar_correcao_sob_lock(local_sha: str, dados: dict, topo: str,
+                                novo: bool) -> bool:
+    """Grava o pedido (quando novo) e dispara `corrigir-push`; True se disparou.
+
+    Quem chama segura `push-fundo/.retomada.lock`. Com `novo=False`
+    (retomada), o pedido antigo só é substituído depois de haver PID.
+    Falha ao gravar o PID mata o filho; falha antes de disparar apaga o
+    pedido novo.
+    """
+    caminho = base_dir() / "push-fundo" / f"{local_sha}.json"
+    _registrar_origem_retomada(pasta_principal(topo))
+    if novo:
+        try:
+            _gravar_pedido(caminho, dados)
+        except OSError as exc:
+            log(f"push em fundo: não consegui gravar {caminho}: {exc}")
+            return False
+    try:
+        arq_log = (base_dir() / "log.txt").open("a", encoding="utf-8")
+    except OSError as exc:
+        if novo:
+            try:
+                caminho.unlink(missing_ok=True)
+            except OSError:
+                pass
+        log(f"push em fundo: não consegui abrir o log: {exc}")
+        return False
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()),
+             "corrigir-push", local_sha],
+            start_new_session=True, stdin=subprocess.DEVNULL,
+            stdout=arq_log, stderr=arq_log, cwd=topo)
+    except OSError as exc:
+        if novo:
+            try:
+                caminho.unlink(missing_ok=True)
+            except OSError:
+                pass
+        log(f"push em fundo: não consegui disparar corrigir-push: {exc}")
+        return False
+    finally:
+        try:
+            arq_log.close()
+        except OSError:
+            pass
+    try:
+        _gravar_pedido(caminho, {**dados, "pid": proc.pid})
+    except OSError as exc:
+        proc.kill()
+        proc.wait()
+        if novo:
+            try:
+                caminho.unlink(missing_ok=True)
+            except OSError:
+                pass
+        log(f"push em fundo: não consegui gravar o PID em {caminho}: {exc}")
+        return False
+    log(f"push em fundo disparado para {sha7(local_sha)} (pid {proc.pid})")
+    return True
 
 
 def _ler_cmdline(pid: int) -> list[str]:
@@ -5549,8 +5612,8 @@ def _ler_cmdline(pid: int) -> list[str]:
     return [a.decode("utf-8", "replace") for a in bruto.split(b"\0") if a]
 
 
-def _pid_retentar_vivo(pid: int, sha: str) -> bool:
-    """True se o processo existe e é a retentativa (retentar-push) deste sha.
+def _pid_retentar_vivo(pid: int, sha: str, sub: str = "retentar-push") -> bool:
+    """True se o processo existe e é o `sub` (retentar/corrigir-push) deste sha.
 
     Um pid reciclado por outro programa conta como morto. Sem /proc (não
     Linux), cai para `os.kill(pid, 0)`, que não distingue o programa.
@@ -5574,7 +5637,7 @@ def _pid_retentar_vivo(pid: int, sha: str) -> bool:
     except OSError:
         return True  # na dúvida, não redisparar
     return (len(argv) == 4 and argv[1] == str(Path(__file__).resolve())
-            and argv[2:] == ["retentar-push", sha])
+            and argv[2:] == [sub, sha])
 
 
 def _gravar_pedido(caminho: Path, dados: dict) -> None:
@@ -5630,12 +5693,7 @@ def _disparar_sob_lock(local_sha: str, remote: str, remote_ref: str,
              "quando": quando if quando else agora_iso()}
     if retomadas > 0:
         dados["retomadas"] = retomadas
-    try:
-        cache = pasta_cache_repo(retomada=True)
-        cache.mkdir(parents=True, exist_ok=True)
-        (cache / "origem").write_text(principal, encoding="utf-8")
-    except OSError as exc:
-        log(f"retentar-push: não consegui registrar a origem: {exc}")
+    _registrar_origem_retomada(principal)
     try:
         arq_log = (base_dir() / "log.txt").open("a", encoding="utf-8")
     except OSError as exc:
@@ -5777,6 +5835,166 @@ def retomar_retentativas_orfas(topo: str) -> int:
         return 0
 
 
+def _idade_quando_s(quando: object) -> float | None:
+    """Idade em segundos do `quando` ISO; None se ausente ou ilegível."""
+    if not isinstance(quando, str):
+        return None
+    try:
+        instante = datetime.fromisoformat(quando)
+    except ValueError:
+        return None
+    if instante.tzinfo is None:
+        instante = instante.astimezone()
+    return (datetime.now().astimezone() - instante).total_seconds()
+
+
+def _remoto_desconhecido(topo: str) -> bool:
+    """True se a ponta remota lida por push_ainda_vale não existe aqui.
+
+    Os ancestrais do commit local estão todos no repositório (salvo clone
+    raso): ponta ausente significa que o remoto andou.
+    """
+    ponta = _ULTIMO_REMOTO_SHA.get()
+    if not ponta:
+        return False
+    raso = git(["rev-parse", "--is-shallow-repository"], cwd=topo)
+    return (raso.returncode == 0 and raso.stdout.strip() == "false"
+            and git(["cat-file", "-e", ponta], cwd=topo).returncode in (1, 128))
+
+
+def _retomar_correcoes_orfas(topo: str) -> int:
+    """Corpo de retomar_correcoes_orfas (sem a guarda de exceções)."""
+    pasta = base_dir() / "push-fundo"
+    if not pasta.is_dir():
+        return 0
+    fd = os.open(pasta / ".retomada.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0  # outra retomada em curso
+        retomados = 0
+        for arq in sorted(pasta.glob("*.json")):
+            try:
+                sha = arq.stem
+                if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha):
+                    continue
+                dados = _ler_json(arq)
+                remote = (dados.get("remote") if isinstance(dados, dict)
+                          else None)
+                remote_ref = (dados.get("remote_ref")
+                              if isinstance(dados, dict) else None)
+                local_ref = (dados.get("local_ref")
+                             if isinstance(dados, dict) else None)
+                if (not isinstance(remote, str)
+                        or not isinstance(remote_ref, str)
+                        or not isinstance(local_ref, str)
+                        or not local_ref.startswith("refs/heads/")):
+                    log(f"corrigir-push {sha7(sha)}: pedido inválido; apagando")
+                    arq.unlink(missing_ok=True)
+                    continue
+                pid = dados.get("pid")
+                if (isinstance(pid, int) and not isinstance(pid, bool)
+                        and pid > 0):
+                    if _pid_retentar_vivo(pid, sha, "corrigir-push"):
+                        continue
+                elif _recente_sem_pid(dados.get("quando")):
+                    continue
+                idade = _idade_quando_s(dados.get("quando"))
+                if idade is None or idade > CORRECAO_ORFA_MAX_S:
+                    log(f"corrigir-push {sha7(sha)}: pedido velho ou com "
+                        "quando ilegível; apagando")
+                    arq.unlink(missing_ok=True)
+                    continue
+                estado = estado_ref_local(local_ref, sha, topo)
+                if estado == "erro":
+                    continue
+                if estado == "andou":
+                    log(f"corrigir-push {sha7(sha)}: {local_ref} andou; "
+                        "pedido apagado")
+                    ponta_p = git(["rev-parse", "-q", "--verify",
+                                   f"{local_ref}^{{commit}}"], cwd=topo)
+                    ponta = (ponta_p.stdout.strip()
+                             if ponta_p.returncode == 0 else "")
+                    if ponta and ancestral(sha, ponta, topo) is True:
+                        notificar(
+                            "Correção interrompida",
+                            f"{sha7(sha)}: a correção foi interrompida e a "
+                            "branch já tem commits novos; rode git push de novo")
+                    arq.unlink(missing_ok=True)
+                    continue
+                vale = push_ainda_vale(sha, remote, remote_ref, topo)
+                if vale == "vale" and _remoto_desconhecido(topo):
+                    vale = "obsoleto"
+                if vale == "ja_no_remoto":
+                    log(f"corrigir-push {sha7(sha)}: já está no remoto; "
+                        "pedido apagado")
+                    arq.unlink(missing_ok=True)
+                    continue
+                if vale == "obsoleto":
+                    notificar(
+                        "Push ficou obsoleto",
+                        f"{sha7(sha)}: a correção foi interrompida e "
+                        f"{remote_ref} andou no remoto; faça rebase e rode "
+                        "git push de novo")
+                    log(f"corrigir-push {sha7(sha)}: remoto andou; "
+                        "pedido apagado")
+                    arq.unlink(missing_ok=True)
+                    continue
+                if vale != "vale":
+                    continue
+                try:
+                    n = int(dados.get("retomadas") or 0)
+                except (TypeError, ValueError):
+                    n = 0
+                if n >= RETOMADAS_MAX:
+                    notificar(
+                        "Correção interrompida",
+                        f"{sha7(sha)}: a correção morreu {n} vezes; rode git "
+                        "push de novo quando puder")
+                    log(f"corrigir-push {sha7(sha)}: desistiu após {n} "
+                        "retomadas; pedido apagado")
+                    arq.unlink(missing_ok=True)
+                    continue
+                dados_novos = {k: v for k, v in dados.items() if k != "pid"}
+                dados_novos["retomadas"] = n + 1
+                if _disparar_correcao_sob_lock(
+                        sha, dados_novos,
+                        _pasta_da_branch(local_ref, topo), novo=False):
+                    log(f"corrigir-push {sha7(sha)}: retomado após processo "
+                        f"morto ({n + 1}/{RETOMADAS_MAX})")
+                    retomados += 1
+            except Exception as exc:
+                try:
+                    log(f"retomar: pedido {arq.name} ignorado: {exc}")
+                except Exception:
+                    pass
+        return retomados
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def retomar_correcoes_orfas(topo: str) -> int:
+    """Retoma correções de push em fundo órfãs; nunca levanta exceção.
+
+    Respeita `habilitado()` como `retomar_retentativas_orfas`.
+    """
+    try:
+        if not habilitado():
+            return 0
+        return _retomar_correcoes_orfas(topo)
+    except Exception as exc:
+        try:
+            log(f"retomar: correções: falhou: {exc}")
+        except Exception:
+            pass
+        return 0
+
+
 def _retomar_todos() -> int:
     """Roda `retomar` em cada repositório conhecido pelo cache (um por repo)."""
     cache_base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
@@ -5813,15 +6031,20 @@ def _retomar_todos() -> int:
         except (OSError, subprocess.SubprocessError) as exc:
             log(f"retomar --todos: {origem}: {exc}")
             saida = f"falhou: {exc}"
+        saida = "; ".join(saida.splitlines())
         print(f"{origem}: {saida}")
     return 0
 
 
 def cmd_retomar(args: list[str]) -> int:
-    """Subcomando retomar: redispara retentativas de push órfãs (--todos: em todos os repos)."""
+    """Subcomando retomar: redispara retentativas/correções órfãs (--todos: todos os repos)."""
     if not args:
-        n = retomar_retentativas_orfas(toplevel())
+        topo = toplevel()
+        n = retomar_retentativas_orfas(topo)
+        m = retomar_correcoes_orfas(topo)
         print(f"retomar: {n} retentativa(s) retomada(s)")
+        if m:
+            print(f"retomar: {m} correção(ões) retomada(s)")
         return 0
     if args == ["--todos"]:
         return _retomar_todos()
@@ -8107,8 +8330,18 @@ def cmd_desinstalar() -> int:
 def cmd_corrigir_push(sha_curto: str) -> int:
     """Subcomando corrigir-push: correção do push em segundo plano."""
     sha = sha_completo(sha_curto)
-    caminho = base_dir() / "push-fundo" / f"{sha}.json"
-    dados = _ler_json(caminho)
+    pasta = base_dir() / "push-fundo"
+    caminho = pasta / f"{sha}.json"
+    if not pasta.is_dir():
+        log(f"corrigir-push: pedido {sha7(sha)} não encontrado em {caminho}")
+        return 1
+    try:
+        with (pasta / ".retomada.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            dados = _ler_json(caminho)
+    except OSError as exc:
+        log(f"corrigir-push: falha ao ler o pedido {sha7(sha)}: {exc}")
+        return 1
     if not dados:
         log(f"corrigir-push: pedido {sha7(sha)} não encontrado em {caminho}")
         return 1
@@ -8117,6 +8350,7 @@ def cmd_corrigir_push(sha_curto: str) -> int:
     remote_ref = dados.get("remote_ref")
     local_ref = dados.get("local_ref")
     topo = toplevel()
+    preservar = False
     try:
         espera = corrigir_espera_lock_s()
         ref = (local_ref if isinstance(local_ref, str)
@@ -8177,11 +8411,16 @@ def cmd_corrigir_push(sha_curto: str) -> int:
                 return rc
             notificar(*mensagem_pos_correcao(sha, topo))
             return rc
+    except SystemExit as exc:
+        if exc.code == 143:
+            preservar = True
+        raise
     finally:
-        try:
-            caminho.unlink()
-        except OSError:
-            pass
+        if not preservar:
+            try:
+                caminho.unlink()
+            except OSError:
+                pass
 
 
 def sha_remoto(remote: str, remote_ref: str, topo: str) -> str | None:

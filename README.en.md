@@ -81,6 +81,7 @@ All commands use the form `git revisor <subcommand>`, resolved by the `git-revis
 | `corrigir <sha>` | Runs the worker fix flow in the foreground. |
 | `corrigir-push <sha>` | Runs the fix of a push in the background. |
 | `retentar-push <sha>` | Waits for the machine to become free and resends a push held for infra or lock reasons. |
+| `retomar [--todos]` | Resumes push retries and background fixes whose process died (reboot, crash): up to 3 times; fixes only when under 24 h old, with the branch on the same commit and the remote unchanged. `--todos` covers every known repository. |
 | `suite-completa <sha>` | Runs the full suite of the tree in the background. |
 | `qa <sha>` | Runs the client QA of an already pushed sha. |
 | `pendentes` | Re-reviews the commits left inconclusive. |
