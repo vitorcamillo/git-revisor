@@ -131,6 +131,7 @@ def test_revisar_com_ia_publica_revisando(repo, monkeypatch) -> None:
         lidas.append(_ler_estado())
         return 0, "VEREDITO: APROVADO"
 
+    monkeypatch.setattr(mod.shutil, "which", lambda nome: f"/usr/bin/{nome}")
     monkeypatch.setattr(mod, "chamar_comando", fake)
     veredito, _saida = mod.revisar_com_ia("prompt de teste", str(repo))
     assert veredito == "APROVADO"
@@ -217,6 +218,7 @@ def test_estado_nunca_contem_prompt(repo, monkeypatch) -> None:
         lidos.append(_arquivo_estado().read_text(encoding="utf-8"))
         return 0, "VEREDITO: APROVADO"
 
+    monkeypatch.setattr(mod.shutil, "which", lambda nome: f"/usr/bin/{nome}")
     monkeypatch.setattr(mod, "chamar_comando", fake)
     veredito, _saida = mod.revisar_com_ia(
         segredo + " diff confidencial", str(repo))
