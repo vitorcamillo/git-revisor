@@ -286,7 +286,8 @@ def test_plano_encerrado_pula_a_familia_e_guarda_o_motivo(tmp_path, monkeypatch)
         assert mod.revisar_com_ia("p", str(tmp_path))[0] == "APROVADO"
     assert [c["cmd"][0] for c in chamadas] == ["muse-ask", "codex-ask", "codex-ask"]
     assert mod.sem_cota_ate("muse") == ate
-    assert "revisor muse pulado: sem plano" in logs
+    hora = time.strftime("%d/%m %H:%M", time.localtime(ate))
+    assert f"revisor muse pulado: sem plano até {hora}" in logs
     mod.marcar_sem_cota("codex", ate)
     assert mod.motivo_sem_cota("codex") == "sem cota"
     mod.limpar_sem_cota("muse")

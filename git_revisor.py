@@ -2366,7 +2366,11 @@ def revisar_com_ia(prompt: str, cwd: str) -> tuple[str, str]:
             continue
         ate = sem_cota_ate(familia)
         if ate is not None and ate > time.time():
-            log(f"revisor {familia} pulado: {motivo_sem_cota(familia)}")
+            try:
+                hora = datetime.fromtimestamp(ate).strftime("%d/%m %H:%M")
+            except (OSError, ValueError, OverflowError):
+                hora = "?"
+            log(f"revisor {familia} pulado: {motivo_sem_cota(familia)} até {hora}")
             continue
         cmd, antes, env = degrau_revisao(familia)
         if shutil.which(cmd[0]) is None:
