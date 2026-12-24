@@ -5658,12 +5658,31 @@ def _ensaio_no_argv(argv: list[str]) -> bool | None:
 
 
 def _pai_e_argv_ps(pid: int) -> tuple[int, list[str]] | None:
-    """`_pai_e_argv` sem /proc (macOS, BSD); separa os argumentos por espaço."""
+    """Sem /proc, prefira o argv nativo ao texto ambíguo do ps."""
+    try:
+        import psutil
+    except ImportError:
+        pass
+    else:
+        try:
+            processo = psutil.Process(pid)
+            return processo.ppid(), processo.cmdline()
+        except (psutil.Error, OSError):
+            pass
+
     try:
         p = subprocess.run(["ps", "-ww", "-o", "ppid=", "-o", "args=",
                             "-p", str(pid)], check=False, capture_output=True,
                            text=True, errors="replace", timeout=10)
-        pai, *argv = p.stdout.split()
+        pai, linha = p.stdout.rstrip("\n").split(maxsplit=1)
+        argv = linha.split(" ")  # dois espaços podem delimitar um valor vazio
+        # Sem argv nativo, espaços em -C e outras opções podem ocultar
+        # o subcomando. Na dúvida, proteja um possível ensaio.
+        if (os.path.basename(argv[0]) == "git" and "push" in argv
+                and _ensaio_no_argv(argv) is None):
+            candidato = [argv[0], *argv[argv.index("push"):]]
+            if _ensaio_no_argv(candidato):
+                argv = candidato
         return int(pai), argv
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
@@ -5695,7 +5714,7 @@ def push_de_ensaio() -> bool:
         return True
     pid = os.getppid()
     vistos: set[int] = set()
-    while pid > 1 and pid not in vistos:
+    while pid > 0 and pid not in vistos:
         vistos.add(pid)
         lido = _pai_e_argv(pid)
         if lido is None:

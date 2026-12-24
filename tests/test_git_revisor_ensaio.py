@@ -13,6 +13,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -269,7 +270,45 @@ def test_argumento_vazio_nao_some_da_leitura():
         filho.communicate()
 
 
-def test_leitura_por_ps_sem_proc():
+def test_argv_nativo_sem_proc_preserva_espacos_e_vazio():
+    pytest.importorskip("psutil")
+    comando = ["sh", "-c", "read x", "/tmp/meu projeto", "", "-n"]
+    with subprocess.Popen(comando, stdin=subprocess.PIPE) as filho:
+        try:
+            assert mod._pai_e_argv_ps(filho.pid) == (os.getpid(), comando)
+        finally:
+            filho.kill()
+
+
+def test_leitura_por_ps_sem_proc(monkeypatch):
+    monkeypatch.setitem(sys.modules, "psutil", None)
     pai, argv = mod._pai_e_argv_ps(os.getpid())
     assert pai == os.getppid()
     assert argv
+
+
+@pytest.mark.parametrize("pid, linha", [
+    (1, "git push -n"),
+    (42, "git -C /tmp/meu projeto push --dry-run"),
+    (42, "git -C  push -o  -n"),
+])
+def test_ancestral_em_ensaio_com_lock_ocupado(repo, lock_ocupado, monkeypatch,
+                                              capsys, pid, linha):
+    sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    with monkeypatch.context() as m:
+        m.setattr(mod.os, "getppid", lambda: pid)
+        m.setattr(mod, "_pai_e_argv", mod._pai_e_argv_ps)
+        m.setitem(sys.modules, "psutil", None)
+        m.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(
+            a, 0, stdout=f"  0 {linha}\n"))
+        ensaio = mod.push_de_ensaio()
+
+    assert ensaio
+    monkeypatch.setattr(mod, "_PUSH_ENSAIO", ensaio)
+    monkeypatch.setattr(mod, "_PUSH_PRIMEIRO_PLANO", True)
+    assert mod.esperar_fila_e_revisar(
+        [(sha, f"{sha}~1", "refs/heads/main", "refs/heads/main")], "origin") == 1
+    saida = capsys.readouterr().out
+    assert mod.MARCADOR_PUSH_SEGURADO in saida
+    assert "ensaio" in saida
+    assert not _pedidos(repo, "retentar-push")
