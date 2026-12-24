@@ -94,8 +94,8 @@ def test_rodar_worker_exit75_sem_reset_usa_padrao(
 
 def test_rodar_worker_exit75_reset_distante_usa_padrao(
         monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reset a +48 h (além de 24 h) é ignorado → prazo ≈ agora + 600 s."""
-    reset_longe = int(time.time()) + 48 * 3600
+    """Reset além do teto (35 dias) é ignorado → prazo ≈ agora + 600 s."""
+    reset_longe = int(time.time()) + mod.COTA_ESPERA_MAX_S + 3600
 
     def falso_chamar(cmd: list[str], cwd: str, modo_args: list[str],
                      timeout: int,

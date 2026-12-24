@@ -269,6 +269,33 @@ def test_prazo_sem_cota_limites(monkeypatch) -> None:
         assert mod.prazo_sem_cota("x") == esperado
 
 
+def test_plano_encerrado_pula_a_familia_e_guarda_o_motivo(tmp_path, monkeypatch) -> None:
+    """Wrapper sem plano: a lista segue, a próxima revisão nem chama e o motivo aparece."""
+    _ambiente(tmp_path, monkeypatch, {"correcao": ["muse", "codex", "claude", "glm"]})
+    logs: list[str] = []
+    monkeypatch.setattr(mod, "log", logs.append)
+    ate = int(time.time()) + 5 * 24 * 3600
+
+    def handler(chamadas, cmd, args, stderr_out, env_extra):
+        if cmd[0] != "muse-ask":
+            return 0, SAIDA_OK
+        stderr_out.append(f"worker-ask-quota-reset: {ate}\nworker-ask-blocked-reason: plano\n")
+        return 75, ""
+    chamadas = _fake_chamadas(monkeypatch, handler)
+    for _ in range(2):
+        assert mod.revisar_com_ia("p", str(tmp_path))[0] == "APROVADO"
+    assert [c["cmd"][0] for c in chamadas] == ["muse-ask", "codex-ask", "codex-ask"]
+    assert mod.sem_cota_ate("muse") == ate
+    assert "revisor muse pulado: sem plano" in logs
+    mod.marcar_sem_cota("codex", ate)
+    assert mod.motivo_sem_cota("codex") == "sem cota"
+    mod.limpar_sem_cota("muse")
+    assert "motivos" not in json.loads(mod.arquivo_cota_workers().read_text())
+    mod.limpar_sem_cota("codex")
+    assert not mod.arquivo_cota_workers().exists()
+    assert mod.motivo_sem_cota("muse") == "sem cota"
+
+
 def test_prazo_de_dois_segundos_ainda_chama(tmp_path, monkeypatch) -> None:
     """Prazo de 2 s ainda chama e trunca o limite para inteiro."""
     _ambiente(tmp_path, monkeypatch, LISTA_USUARIO)

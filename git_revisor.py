@@ -1180,7 +1180,9 @@ def trava_checks(cede: bool = False) -> Iterator[bool]:
 
 
 COTA_ESPERA_PADRAO_S = 600
-COTA_ESPERA_MAX_S = 24 * 3600
+# Cota semanal/mensal volta em dias: um teto de 24 h descartava o prazo e tentava a cada 10 min.
+COTA_ESPERA_MAX_S = 35 * 24 * 3600
+_PLANO_RE = re.compile(r"^worker-ask-blocked-reason: plano$", re.M)
 _COTA_RESET_RE = re.compile(r"worker-ask-quota-reset:\s*(\d+)")
 
 
@@ -1202,12 +1204,17 @@ def reset_de_cota(stderr: str) -> int | None:
         return None
 
 
-def marcar_sem_cota(familia: str, ate: int) -> None:
-    """Registra que `familia` está sem cota até o epoch `ate` (escrita atômica)."""
-    _atualizar_cota(familia, ate)
+def plano_encerrado(stderr: str) -> bool:
+    """O wrapper informou plano encerrado ou não pago (não é cota que volta sozinha)."""
+    return bool(_PLANO_RE.search(stderr or ""))
 
 
-def _atualizar_cota(familia: str, ate: int | None) -> None:
+def marcar_sem_cota(familia: str, ate: int, plano: bool = False) -> None:
+    """Registra que `familia` está sem cota (ou sem plano) até o epoch `ate`."""
+    _atualizar_cota(familia, ate, plano)
+
+
+def _atualizar_cota(familia: str, ate: int | None, plano: bool = False) -> None:
     """Serializa marcação e limpeza entre threads e processos."""
     try:
         caminho = arquivo_cota_workers()
@@ -1220,6 +1227,10 @@ def _atualizar_cota(familia: str, ate: int | None) -> None:
                 dados = {}
             if not isinstance(dados, dict):
                 dados = {}
+            # `motivos` fica à parte: cada família continua sendo só o epoch.
+            motivos = dados.pop("motivos", None)
+            motivos = motivos if isinstance(motivos, dict) else {}
+            motivos.pop(familia, None)
             if ate is None:
                 if familia not in dados:
                     return
@@ -1229,6 +1240,10 @@ def _atualizar_cota(familia: str, ate: int | None) -> None:
                     return
             else:
                 dados[familia] = int(ate)
+                if plano:
+                    motivos[familia] = "plano"
+            if motivos:
+                dados["motivos"] = motivos
             tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
                                               dir=caminho.parent, delete=False)
             try:
@@ -1257,6 +1272,15 @@ def sem_cota_ate(familia: str) -> int | None:
     if isinstance(valor, float) and valor.is_integer():
         return int(valor)
     return None
+
+
+def motivo_sem_cota(familia: str) -> str:
+    """"sem plano" quando o plano acabou ou não foi pago; senão "sem cota"."""
+    try:
+        motivos = json.loads(arquivo_cota_workers().read_text(encoding="utf-8"))["motivos"]
+        return "sem plano" if motivos.get(familia) == "plano" else "sem cota"
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return "sem cota"
 
 
 def prazo_sem_cota(stderr: str) -> int:
@@ -2342,7 +2366,7 @@ def revisar_com_ia(prompt: str, cwd: str) -> tuple[str, str]:
             continue
         ate = sem_cota_ate(familia)
         if ate is not None and ate > time.time():
-            log(f"revisor {familia} pulado: sem cota")
+            log(f"revisor {familia} pulado: {motivo_sem_cota(familia)}")
             continue
         cmd, antes, env = degrau_revisao(familia)
         if shutil.which(cmd[0]) is None:
@@ -2357,7 +2381,8 @@ def revisar_com_ia(prompt: str, cwd: str) -> tuple[str, str]:
                                        stderr_out=erros, env_extra=env)
         if codigo in (75, 124):
             if codigo == 75:
-                marcar_sem_cota(familia, prazo_sem_cota("".join(erros)))
+                marcar_sem_cota(familia, prazo_sem_cota("".join(erros)),
+                                plano_encerrado("".join(erros)))
             log(f"revisor {familia} indisponível (exit {codigo}); "
                 "próximo da lista")
             continue
@@ -7314,10 +7339,10 @@ def _rodar_cadeia(tarefa: str, cwd: str) -> str | None:
         ate = sem_cota_ate(familias[i])
         if ate is not None and ate > time.time():
             try:
-                hora = datetime.fromtimestamp(ate).strftime("%H:%M")
+                hora = datetime.fromtimestamp(ate).strftime("%d/%m %H:%M")
             except (OSError, ValueError, OverflowError):
                 hora = "?"
-            log(f"worker {cmd[0]} pulado: sem cota até {hora}")
+            log(f"worker {cmd[0]} pulado: {motivo_sem_cota(familias[i])} até {hora}")
             continue
         erros: list[str] = []
         publicar_fase(modelo=familia)
@@ -7327,7 +7352,8 @@ def _rodar_cadeia(tarefa: str, cwd: str) -> str | None:
                                        stderr_out=erros)
         log(f"worker {cmd[0]} ({modo}) exit {codigo}: {saida.strip()[:200] or '(sem saída)'}")
         if codigo == 75:
-            marcar_sem_cota(familias[i], prazo_sem_cota("".join(erros)))
+            marcar_sem_cota(familias[i], prazo_sem_cota("".join(erros)),
+                            plano_encerrado("".join(erros)))
         elif codigo == 0:
             limpar_sem_cota(familias[i])
             return familia_do_comando(cmd) or familia
