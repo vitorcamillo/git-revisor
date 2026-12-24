@@ -201,6 +201,8 @@ TEMPO_ESPERA_CHECK_RAPIDO = 20
 # retentativa em fundo (agente/terminal não fica preso atrás de outro build)
 TEMPO_ESPERA_CHECK_PUSH = 4 * 60
 _PUSH_PRIMEIRO_PLANO = False
+# hook de `git push --dry-run` (ver `push_de_ensaio`): nada pode empurrar depois
+_PUSH_ENSAIO = False
 TEMPO_GIT = 60
 # push interno pode incluir revisão + checks do pre-push aninhado (ex.: Maven)
 TEMPO_PUSH_INTERNO = 45 * 60
@@ -5609,6 +5611,105 @@ def _ler_cmdline(pid: int) -> list[str]:
     return [a.decode("utf-8", "replace") for a in bruto.split(b"\0") if a]
 
 
+# opções com valor no argumento seguinte, que pode se parecer com `-n`
+_GIT_OPCOES_COM_VALOR = ("-C", "-c", "--git-dir", "--work-tree", "--namespace",
+                         "--config-env", "--super-prefix", "--attr-source")
+_PUSH_OPCOES_COM_VALOR = ("--repo", "--receive-pack", "--exec",
+                          "--push-option", "--recurse-submodules")
+
+
+def _ensaio_no_argv(argv: list[str]) -> bool | None:
+    """True/False se argv é um `git push` com/sem `--dry-run`; None se não é push.
+
+    Segue as regras do git: opção depois dos refspecs, abreviação (`--dry`),
+    curtas agrupadas (`-vn`), a última vence (`--no-dry-run`) e `--` encerra.
+    """
+    programa = os.path.basename(argv[0]) if argv else ""
+    args = iter(argv[1:])
+    if programa == "git":
+        for arg in args:
+            if arg in _GIT_OPCOES_COM_VALOR:
+                next(args, None)
+            elif not arg.startswith("-"):
+                if arg != "push":
+                    return None
+                break
+        else:
+            return None
+    elif programa != "git-push":
+        return None
+    ensaio = False
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            if len(arg) > 3 and "--dry-run".startswith(arg):
+                ensaio = True
+            elif len(arg) > 5 and "--no-dry-run".startswith(arg):
+                ensaio = False
+            elif any(o.startswith(arg) for o in _PUSH_OPCOES_COM_VALOR):
+                next(args, None)
+        elif arg.startswith("-"):
+            curtas, tem_o, valor = arg[1:].partition("o")
+            ensaio = ensaio or "n" in curtas
+            if tem_o and not valor:
+                next(args, None)
+    return ensaio
+
+
+def _pai_e_argv_ps(pid: int) -> tuple[int, list[str]] | None:
+    """`_pai_e_argv` sem /proc (macOS, BSD); separa os argumentos por espaço."""
+    try:
+        p = subprocess.run(["ps", "-ww", "-o", "ppid=", "-o", "args=",
+                            "-p", str(pid)], check=False, capture_output=True,
+                           text=True, errors="replace", timeout=10)
+        pai, *argv = p.stdout.split()
+        return int(pai), argv
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def _pai_e_argv(pid: int) -> tuple[int, list[str]] | None:
+    """(pid do pai, argv) do processo; None se não deu para ler."""
+    try:
+        pasta = Path(f"/proc/{pid}")
+        estado = (pasta / "stat").read_text(encoding="utf-8", errors="replace")
+        # argumento vazio conta: `-o "" -n` é ensaio
+        bruto = (pasta / "cmdline").read_bytes().split(b"\0")[:-1]
+        return (int(estado.rsplit(")", 1)[1].split()[1]),
+                [a.decode("utf-8", "replace") for a in bruto])
+    except (OSError, ValueError, IndexError):
+        return _pai_e_argv_ps(pid)
+
+
+def push_de_ensaio() -> bool:
+    """True se este pre-push vem de `git push --dry-run` ou `REVISOR_ENSAIO=1`.
+
+    O git não conta ao hook que é ensaio: vale a linha de comando do
+    `git push` ancestral mais próximo (alias já chega expandido nela). Para em
+    outro git_revisor: o push acima dele não é o deste hook. Sem achar um
+    `git push` legível (outro programa chamou o hook), conta como push normal;
+    para esse caso existe a variável.
+    """
+    if os.environ.get("REVISOR_ENSAIO") == "1":
+        return True
+    pid = os.getppid()
+    vistos: set[int] = set()
+    while pid > 1 and pid not in vistos:
+        vistos.add(pid)
+        lido = _pai_e_argv(pid)
+        if lido is None:
+            return False
+        pid, argv = lido
+        ensaio = _ensaio_no_argv(argv)
+        if ensaio is not None:
+            return ensaio
+        if any(os.path.basename(a) in ("git_revisor.py", "git-revisor")
+               for a in argv[:2]):
+            return False
+    return False
+
+
 def _pid_retentar_vivo(pid: int, sha: str, sub: str = "retentar-push") -> bool:
     """True se o processo existe e é o `sub` (retentar/corrigir-push) deste sha.
 
@@ -5645,6 +5746,11 @@ def _gravar_pedido(caminho: Path, dados: dict) -> None:
 
 def disparar_retentar_push(local_sha: str, remote: str, remote_ref: str,
                            local_ref: str, topo: str) -> bool:
+    """Agenda o reenvio do push segurado; False se não agendou (ou é ensaio)."""
+    if _PUSH_ENSAIO:
+        log(f"retentar-push: {sha7(local_sha)} é ensaio (--dry-run); "
+            "reenvio não agendado")
+        return False
     pasta = base_dir() / "retentar-push"
     try:
         pasta.mkdir(parents=True, exist_ok=True)
@@ -6064,8 +6170,14 @@ def caminho_correcao_push(novos: list[str], local_sha: str, relatorio: str,
 
     Push interno (REVISOR_SEM_CORRECAO=1) não corrige de novo: reprovação em
     push aninhado pede um novo `git push` do usuário. Ref que não é branch
-    local (HEAD destacado, sha solto) corre em frente.
+    local (HEAD destacado, sha solto) corre em frente. Ensaio (`--dry-run`)
+    só mostra o relatório: as duas correções terminam em push de verdade.
     """
+    if _PUSH_ENSAIO:
+        print("revisor: ensaio (--dry-run) reprovado; nada foi corrigido nem "
+              "enviado. O git push de verdade dispara a correção.")
+        log(f"push de ensaio: {sha7(local_sha)} reprovado; sem correção")
+        return 1
     if os.environ.get("REVISOR_SEM_CORRECAO") == "1":
         print("revisor: push interno bloqueado: commits novos reprovados; "
               "rode git push de novo para corrigir")
@@ -6186,13 +6298,16 @@ def _revisar_intervalo(reserva, novos, local_sha, topo, ja_aprovados,
             msg = (f"{MARCADOR_PUSH_SEGURADO}; {MARCADOR_RETENTATIVA_AGENDADA} "
                    "assim que a máquina liberar (git revisor status). Não "
                    "precisa fazer nada.")
+        elif _PUSH_ENSAIO:
+            msg = (f"{MARCADOR_PUSH_SEGURADO}; é só um ensaio (--dry-run): "
+                   "nenhum reenvio foi agendado.")
         else:
             msg = (f"{MARCADOR_PUSH_SEGURADO}; a retentativa automática NÃO "
                    "foi agendada: rode git push de novo quando a máquina "
                    "liberar.")
         print(f"revisor: {relatorio.strip()}")
         print(msg)
-        if not disparou:
+        if not disparou and not _PUSH_ENSAIO:
             notificar("Push segurado", msg)
         return 1
 
@@ -6696,6 +6811,9 @@ def esperar_fila_e_revisar(refs: list[tuple], remote: str) -> int:
         return revisar_refs(refs, remote)
     log("pre-push: esgotada a espera pela trava de revisão")
     print(MARCADOR_PUSH_SEGURADO)
+    if _PUSH_ENSAIO:
+        print("revisor: é só um ensaio (--dry-run): nenhum reenvio foi agendado.")
+        return 1
     agendados: set[str] = set()
     for item in refs:
         sha = item[0]
@@ -10004,6 +10122,10 @@ def disparar_qa(novos: list[str], local_sha: str, topo: str, base: str,
     """
     if not novos:
         return
+    if _PUSH_ENSAIO:
+        # nada foi publicado, e a correção do QA empurra de verdade
+        log(f"qa: {sha7(local_sha)} é ensaio (--dry-run); pulado")
+        return
     if os.environ.get("REVISOR_QA") == "0":
         return
     if cfg("qa", "true").lower() == "false":
@@ -12055,10 +12177,12 @@ def cmd_hook(args: list[str]) -> int:
     if nome == "post-commit" and len(args) == 1:
         return hook_post_commit()
     if nome == "pre-push" and len(args) == 3:
-        global _PUSH_PRIMEIRO_PLANO
+        global _PUSH_PRIMEIRO_PLANO, _PUSH_ENSAIO
         # push interno (autopush/retentativa) já roda em fundo: espera o
         # lock de checks por TEMPO_ESPERA_CHECK em vez de prender o terminal
         _PUSH_PRIMEIRO_PLANO = push_em_primeiro_plano()
+        # já no início: depois o git pai pode ter morrido (Ctrl+C)
+        _PUSH_ENSAIO = push_de_ensaio()
         entrada = sys.stdin.read()
         return hook_pre_push(args[1], args[2], entrada)
     print(f"revisor: hook desconhecido: {' '.join(args)}", file=sys.stderr)

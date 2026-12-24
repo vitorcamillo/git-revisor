@@ -112,6 +112,7 @@ The external AI commands can be overridden with `REVISOR_CMD_*` environment vari
 | `REVISOR_CMD_WORKER_MUSE` | `muse-ask --model muse-wonder-1.0 --effort max --timeout 1500` | Next worker in the fix chain. |
 | `REVISOR_CMD_GITLEAKS` | `gitleaks` | Secret detector; without it on the `PATH`, pre-push proceeds. |
 | `REVISOR_PULAR` | — | With `1`, sends the push without review. |
+| `REVISOR_ENSAIO` | — | With `1`, treats the push as a rehearsal: it reviews, but schedules no resend, applies no fix and runs no QA. `--dry-run` (or `-n`, aliases included) is already recognized from the Git command line; use the variable, together with `--dry-run`, when another program calls the hook. On its own it does not stop the push. |
 | `REVISOR_SEM_CORRECAO` | — | With `1`, the internal push does not fix again. |
 | `REVISOR_TEMPO_REVISOR` | `1500` | Timeout in seconds for reviewer calls. |
 | `REVISOR_TEMPO_WORKER` | `1800` | Timeout in seconds for worker calls. |

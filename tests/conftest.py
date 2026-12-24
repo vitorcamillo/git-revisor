@@ -13,7 +13,8 @@ def cache_isolado(tmp_path, monkeypatch, request):
     # retentativa faria os testes de lock ocupado esperarem 90 min.
     for variavel in ("REVISOR_FILA_DESDE", "REVISOR_RETENTATIVA",
                      "REVISOR_RETENTATIVA_ORIGEM", "REVISOR_RESULTADO_PUSH",
-                     "REVISOR_TRAVA_SEGURA", "REVISOR_SEM_CORRECAO"):
+                     "REVISOR_TRAVA_SEGURA", "REVISOR_SEM_CORRECAO",
+                     "REVISOR_ENSAIO"):
         monkeypatch.delenv(variavel, raising=False)
     # Sem tela: nenhum teste (nem subprocesso) dispara notify-send real.
     monkeypatch.delenv("DISPLAY", raising=False)

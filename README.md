@@ -112,6 +112,7 @@ Os comandos externos de IA podem ser substituídos por variáveis de ambiente `R
 | `REVISOR_CMD_WORKER_MUSE` | `muse-ask --model muse-wonder-1.0 --effort max --timeout 1500` | Worker seguinte na cadeia de correção. |
 | `REVISOR_CMD_GITLEAKS` | `gitleaks` | Detector de segredos; sem ele no `PATH`, o pre-push segue. |
 | `REVISOR_PULAR` | — | Com `1`, envia o push sem revisão. |
+| `REVISOR_ENSAIO` | — | Com `1`, trata o push como ensaio: revisa, mas não agenda reenvio, não corrige e não roda QA. O `--dry-run` (ou `-n`, inclusive por alias) já é reconhecido pela linha de comando do Git; use a variável, junto com `--dry-run`, quando outro programa chama o hook. Sozinha ela não impede o envio. |
 | `REVISOR_SEM_CORRECAO` | — | Com `1`, o push interno não corrige de novo. |
 | `REVISOR_TEMPO_REVISOR` | `1500` | Timeout em segundos das chamadas ao revisor. |
 | `REVISOR_TEMPO_WORKER` | `1800` | Timeout em segundos das chamadas ao worker. |
